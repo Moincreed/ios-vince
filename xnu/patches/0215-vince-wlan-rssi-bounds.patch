@@ -1,0 +1,44 @@
+xnu: 0215 vince: Wi-Fi RSSI bounds (auto-join)
+
+After every boot Wi-Fi joined only when the network was tapped in
+Settings. wifid's auto-join refused the saved network with "Below minimum
+RSSI threshold" even at -39 dBm. wifid reads the device's minimum RSSI
+from APPLE80211_IOC_RSSI_BOUNDS (106); IO80211.framework turns the reply
+{u32 version, i32 min, i32 max, i32 threshold} into RSSI_MIN, RSSI_MAX
+and RSSI_THRESHOLD (found by disassembling wifid and IO80211 in the
+shared cache). The driver answered with zeros, so the threshold was 0 dBm.
+Report -90 / -30 / -80 dBm.
+
+diff --git a/bsd/dev/vince_wlan_if.c b/bsd/dev/vince_wlan_if.c
+--- a/bsd/dev/vince_wlan_if.c
++++ b/bsd/dev/vince_wlan_if.c
+@@ -521,12 +521,27 @@ a80211_handle(uint32_t type, bool get, uint8_t *kb, uint32_t len, uint32_t *val)
+ 			}
+ 		}
+ 		return 0;
+-	case 106:       /* RSSI_BOUNDS: nothing to report */
++	case 106:       /* RSSI_BOUNDS: version, then int32 min, max, threshold (dBm), read by IO80211.framework */
++		/*
++		 * wifid takes RSSI_THRESHOLD as the device's minimum RSSI for auto-join: with zeros here every network was
++		 * refused as "Below minimum RSSI threshold" (-39 dBm < 0) and Wi-Fi only joined from Settings. min/max scale
++		 * the signal bars.
++		 */
++		if (get) {
++			if (len < 16) {
++				return EINVAL;
++			}
++			a80211_put32(kb, 0, 1);
++			a80211_put32(kb, 4, (uint32_t)-90);
++			a80211_put32(kb, 8, (uint32_t)-30);
++			a80211_put32(kb, 12, (uint32_t)-80);
++		}
++		return 0;
+ 	case 96:        /* VIRTUAL_IF_ROLE: this is the primary interface */
+ 		if (get && len >= 8) {
+ 			a80211_put32(kb, 0, 1);
+ 		}
+-		return type == 106 ? 0 : EOPNOTSUPP;
++		return EOPNOTSUPP;
+ 	default:
+ 		return EOPNOTSUPP;
+ 	}
