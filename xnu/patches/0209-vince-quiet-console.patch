@@ -6,7 +6,7 @@ On the phone (0208) the 2 MB console log of one boot was ~2400 lines of
 SWEET, not VINCE). Each one is a printf on a 1.4 GHz A53 that also draws
 the UI in software, and they push everything else out of the log. Trace the
 first 300 frames again (DHCP, ARP, DNS of the first join) and limit the
-HFS link notes on VINCE as on SWEET.
+HFS link notes on VINCE as on SWEET. (Builds lean on 0208 otherwise.)
 
 diff --git a/bsd/dev/vince_wlan_if.c b/bsd/dev/vince_wlan_if.c
 --- a/bsd/dev/vince_wlan_if.c
