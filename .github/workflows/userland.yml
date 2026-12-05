@@ -10,6 +10,9 @@ on:
       - "userland/**"
       - ".github/workflows/userland.yml"
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15-intel
@@ -40,3 +43,15 @@ jobs:
         with:
           name: userland-bin
           path: out/
+      # Also to the userland-builds branch (one commit, replaced each build), fetchable with plain git.
+      - name: Publish to userland-builds branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd out
+          git init -q -b userland-builds
+          echo "${{ github.sha }}" > SOURCE_COMMIT
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com             commit -qm "userland for ${{ github.sha }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" userland-builds
