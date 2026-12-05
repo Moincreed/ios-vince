@@ -1,0 +1,71 @@
+xnu: 0212 vince: VinceGPU calls on the console
+
+The first boot with 0211 ran /usr/libexec/vince-gputest ("exec vince-gputest"
+in the log) but its output never reached the console: launchd jobs' stdout
+is not routed there on this port, and the BlueTool stand-in's own lines are
+missing too. Log the GPU user client from the kernel instead: the first 400
+calls (process, selector, sizes, result), every failed call after that, and
+every buffer mapping.
+
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -16,6 +16,7 @@
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
++#include <sys/proc.h>
+ 
+ extern "C" {
+ uint64_t kvtophys(vm_offset_t va);
+@@ -213,6 +214,7 @@
+ 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+ 
+ private:
++	IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *args);
+ 	struct gpu_buffer *buffer(uint32_t handle);
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn gemInfo(struct msm_gem_info *request);
+@@ -435,13 +437,42 @@
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
++	printf("VinceGPU: map buffer %u -> 0x%x\n", (unsigned)type, ret);
+ 	return ret;
+ }
+ 
++/*
++ * 0212: every call of the first 400 (all clients together) goes to the console with its result, and so does every
++ * failed call after that, and every buffer mapping: launchd jobs' stdout is not on the console here, so this is how a
++ * user-space GPU test (vince-gputest) or Mesa is seen from the boot log.
++ */
++static uint32_t gGPUCalls;
++
+ IOReturn
+ VinceGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
+ {
++	IOReturn ret;
++	uint32_t n;
++
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	ret = dispatchMethod(selector, args);
++	n = OSIncrementAtomic((SInt32 *)&gGPUCalls);
++	if (n < 400 || ret != kIOReturnSuccess) {
++		char name[24] = "";
++
++		proc_selfname(name, sizeof(name));
++		printf("VinceGPU: %s call %u sel 0x%x in %u out %u -> 0x%x\n", name, n, selector,
++		    (unsigned)args->structureInputSize, (unsigned)args->structureOutputSize, ret);
++	}
++	return ret;
++}
++
++IOReturn
++VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments *args)
++{
+ 	union {
+ 		struct msm_param param;
+ 		struct msm_gem_new gemNew;
