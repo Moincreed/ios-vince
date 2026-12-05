@@ -172,6 +172,9 @@ def build_vince_adt(seed=None):
         ('device_type', cstr('bluetooth')),
         ('compatible', cstr('vince,bluetooth-stub')),
         ('local-mac-address', bytes([0x02, 0x56, 0x49, 0x4e, 0x43, 0x02])),
+        # bluetoothd's HCI transport: 6 = APPLEBT (the AppleBTHci pipes of VinceBT.cpp). Without it bluetoothd falls
+        # back to its plist (H4BC, a Skywalk UART this phone does not have) and aborts with reason 1201.
+        ('transport-encoding', u32(6)),
     ])
 
     # arm-io with device_type and ranges so pe_arm_get_soc_base_phys() succeeds
