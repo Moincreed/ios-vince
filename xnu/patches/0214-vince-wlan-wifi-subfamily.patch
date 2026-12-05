@@ -1,0 +1,25 @@
+xnu: 0214 vince: en0 is a Wi-Fi interface (status bar Wi-Fi item)
+
+The status bar never showed Wi-Fi. SpringBoard's log (decoded with
+tools/tracev3_fmt.py of the unified log) has
+"NWSystemPathMonitor updateFlags Wi-Fi primary: NO->NO, Ethernet primary:
+NO->YES" and "SBWiFiManager ... _isPrimaryInterface: 0": the interface was
+created with family Ethernet and no subfamily, so its functional type is
+wired. Set the subfamily to Wi-Fi as Apple's Wi-Fi drivers do.
+
+diff --git a/bsd/dev/vince_wlan_if.c b/bsd/dev/vince_wlan_if.c
+--- a/bsd/dev/vince_wlan_if.c
++++ b/bsd/dev/vince_wlan_if.c
+@@ -721,6 +721,12 @@ vif_attach(const uint8_t mac[6])
+ 	e.name = "en";
+ 	e.unit = 0;
+ 	e.family = IFNET_FAMILY_ETHERNET;
++	/*
++	 * A Wi-Fi interface: without the subfamily the stack gives en0 the functional type "wired", NWPathMonitor
++	 * reports Ethernet as the primary network and SpringBoard never shows the Wi-Fi item in the status bar
++	 * (SBWiFiManager keeps _isPrimaryInterface 0).
++	 */
++	e.subfamily = IFNET_SUBFAMILY_WIFI;
+ 	e.type = IFT_ETHER;
+ 	e.start = vif_start;
+ 	e.demux = ether_demux;
