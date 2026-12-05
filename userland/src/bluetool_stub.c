@@ -664,13 +664,11 @@ gpu_thread(void *arg)
 	sleep(30);
 	err = posix_spawn(&pid, path, NULL, NULL, argv, environ);
 	if (err) {
-		printf("vince-gputest: spawn error %d
-", err);
+		printf("vince-gputest: spawn error %d\n", err);
 		return NULL;
 	}
 	waitpid(pid, &st, 0);
-	printf("vince-gputest: exited, status 0x%x
-", st);
+	printf("vince-gputest: exited, status 0x%x\n", st);
 	return NULL;
 }
 

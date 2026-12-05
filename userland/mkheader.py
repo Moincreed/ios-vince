@@ -31,8 +31,7 @@ if len(sys.argv) > 4:
     print("p2pd", len(p2p))
 if len(sys.argv) > 5:
     g = open(sys.argv[5], "rb").read()
-    text += arr("vince_gputest_bin", g) + "
-"
+    text += arr("vince_gputest_bin", g) + "\n"
     print("gputest", len(g))
 open(out, "w").write(text)
 print("bin", len(bin_bytes), "orig plist", len(orig))
