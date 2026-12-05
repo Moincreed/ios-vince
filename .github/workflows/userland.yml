@@ -25,8 +25,13 @@ jobs:
           for f in userland/src/*.c; do
             n=$(basename "$f" .c)
             n=${n%_stub}
+            extra=""
+            if grep -q IOServiceOpen "$f"; then
+              if [ -e "$SDK/System/Library/Frameworks/IOKit.framework" ]; then extra="-framework IOKit"
+              else extra="-Wl,-undefined,dynamic_lookup"; fi
+            fi
             xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 -isysroot "$SDK" -O2 -fblocks \
-              -framework CoreFoundation -Wall -o "out/vince-$n" "$f"
+              -framework CoreFoundation $extra -Wall -o "out/vince-$n" "$f"
             codesign -f -s - --entitlements userland/ent.plist "out/vince-$n"
             file "out/vince-$n"
             ls -la "out/vince-$n"
