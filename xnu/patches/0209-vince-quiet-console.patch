@@ -1,0 +1,34 @@
+xnu: 0209 vince: quieter console (packet trace and HFS link notes)
+
+On the phone (0208) the 2 MB console log of one boot was ~2400 lines of
+"VINCE PKT" (one printf per Wi-Fi frame, up to 50000 frames since 0177) and
+~2900 lines of "hfs: set hardlink bit" (0041 limits those to 8, but only on
+SWEET, not VINCE). Each one is a printf on a 1.4 GHz A53 that also draws
+the UI in software, and they push everything else out of the log. Trace the
+first 300 frames again (DHCP, ARP, DNS of the first join) and limit the
+HFS link notes on VINCE as on SWEET. (Builds lean on 0208 otherwise.)
+
+diff --git a/bsd/dev/vince_wlan_if.c b/bsd/dev/vince_wlan_if.c
+--- a/bsd/dev/vince_wlan_if.c
++++ b/bsd/dev/vince_wlan_if.c
+@@ -843,7 +843,7 @@ vif_trace(const char *dir, const uint8_t *eth, uint32_t len, int r)
+ 	static unsigned n;
+ 	uint16_t et;
+
+-	if (n >= 50000 || len < 14) {
++	if (n >= 300 || len < 14) {
+ 		return;
+ 	}
+ 	n++;
+diff --git a/bsd/sweet_hfs/core/hfs_catalog.c b/bsd/sweet_hfs/core/hfs_catalog.c
+--- a/bsd/sweet_hfs/core/hfs_catalog.c
++++ b/bsd/sweet_hfs/core/hfs_catalog.c
+@@ -757,7 +757,7 @@
+ }
+
+
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_VINCE)
+ /*
+  * SWEET: hard links made by Linux tools lack kHFSHasLinkChainBit and every
+  * lookup of them repairs (in memory) and reports it again; the console

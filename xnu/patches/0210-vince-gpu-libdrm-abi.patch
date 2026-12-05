@@ -1,0 +1,91 @@
+xnu: 0210 vince GPU: contiguous buffers, libdrm-xnu INFO and GEM_CLOSE
+
+Get the VinceGPU user client ready for Mesa freedreno through open-mapple's
+libdrm-xnu/msm stand-in (the Adreno half of the Mapple Metal driver):
+
+- GEM buffers are one physically contiguous range below 4 GB. The GPU runs
+  without its SMMU, so its addresses are physical; a multi-page buffer from
+  inTaskWithOptions() could be scattered and the GPU would write past its
+  first page into unrelated memory.
+- selector 0x70 (INFO: abi 1, chip_id 0x05000600, GMEM 136 KiB at 1 MiB, VA
+  window 0..4 GiB), which libdrm's drmGetVersion() checks, and 0x72
+  (GEM_CLOSE with the handle as a scalar), as in xnu_kernel_qcom_common's
+  sweet_msm.h.
+
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -42,6 +42,8 @@ enum {
+ 	kMsmSubmitQueueNew      = 0x4a,
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
++	kVinceGpuInfo           = 0x70,
++	kVinceGpuGemClose       = 0x72,
+ };
+ 
+ struct msm_timespec {
+@@ -306,13 +308,22 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ 		return kIOReturnNoMemory;
+ 	}
+ 
+-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(
++	/*
++	 * 0210: the GPU runs without its SMMU, so GPU addresses are physical: a buffer must be one physically
++	 * contiguous range (getPhysicalAddress() only names the first page; a multi-page buffer from
++	 * inTaskWithOptions() can be scattered and the GPU would write over whatever follows its first page).
++	 * Below 4 GB, as MSM_PARAM_VA_SIZE says.
++	 */
++	memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+ 	    kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+-	    (vm_size_t)size,
+-	    PAGE_SIZE);
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous,
++	    (mach_vm_size_t)size,
++	    0x00000000fffff000ull);
+ 
+ 	if (memory == NULL) {
++		IOLockLock(gGPULock);
++		bzero(b, sizeof(*b));
++		IOLockUnlock(gGPULock);
+ 		return kIOReturnNoMemory;
+ 	}
+ 
+@@ -448,6 +459,37 @@ VinceGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t zero = 0, patience;
+ 
++	/*
++	 * 0210: the two calls of the open-mapple libdrm-xnu/msm stand-in that are not msm ioctls (selectors as
++	 * xnu_kernel_qcom_common sweet_msm.h): 0x70 INFO returns the ABI block drmGetVersion() checks, 0x72 closes
++	 * a buffer by handle given as a scalar.
++	 */
++	if (selector == kVinceGpuInfo) {
++		struct {
++			uint32_t abi, chip_id, gmem_size, gmem_base;
++			uint64_t va_base, va_size;
++		} info = { 1, 0x05000600u, 136 * 1024, 0x100000, 0, 0x100000000ull };
++
++		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(info)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(args->structureOutput, &info, sizeof(info));
++		args->structureOutputSize = sizeof(info);
++		return kIOReturnSuccess;
++	}
++	if (selector == kVinceGpuGemClose) {
++		if (args->scalarInputCount < 1 || fBuffers == NULL) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(gGPULock);
++		b = buffer((uint32_t)args->scalarInput[0]);
++		if (b != NULL) {
++			freeBuffer(b);
++		}
++		IOLockUnlock(gGPULock);
++		return b != NULL ? kIOReturnSuccess : kIOReturnBadArgument;
++	}
++
+ 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
