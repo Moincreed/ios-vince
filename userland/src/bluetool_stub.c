@@ -25,6 +25,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 
 typedef void *xpc_object_t;
 typedef xpc_object_t xpc_connection_t;
@@ -641,6 +643,37 @@ sc_thread(void *arg)
 	return NULL;
 }
 
+/*
+ * GPU self test: once per boot, 30 s in (after SpringBoard is up), run /usr/libexec/vince-gputest (written by the
+ * kernel's root fix-up) with its output on this process's stdout, the kernel console.
+ */
+extern char **environ;
+
+static void *
+gpu_thread(void *arg)
+{
+	const char *path = "/usr/libexec/vince-gputest";
+	char *argv[] = { (char *)path, NULL };
+	pid_t pid;
+	int st = 0, err;
+
+	(void)arg;
+	if (access(path, X_OK) != 0) {
+		return NULL;
+	}
+	sleep(30);
+	err = posix_spawn(&pid, path, NULL, NULL, argv, environ);
+	if (err) {
+		printf("vince-gputest: spawn error %d
+", err);
+		return NULL;
+	}
+	waitpid(pid, &st, 0);
+	printf("vince-gputest: exited, status 0x%x
+", st);
+	return NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -651,11 +684,19 @@ main(int argc, char **argv)
 	pthread_t wt, sct, wlt;
 	pthread_create(&wt, NULL, wt_thread, NULL);
 	pthread_create(&sct, NULL, sc_thread, NULL);
-	wlog_enable();
-	pthread_create(&wlt, NULL, wlog_thread, NULL);
-	pb_reset();
-	pthread_t pbt;
-	pthread_create(&pbt, NULL, pb_thread, NULL);
+	/* the Wi-Fi log copy (one console line per wifid log line) and the PosterBoard store search slowed every boot
+	 * now that Wi-Fi joins: only on request, like the Wi-Fi self test */
+	if (access("/private/var/tmp/vince-wlog", F_OK) == 0) {
+		wlog_enable();
+		pthread_create(&wlt, NULL, wlog_thread, NULL);
+	}
+	if (access("/private/var/tmp/vince-pbreset3-done", F_OK) != 0) {
+		pb_reset();
+		pthread_t pbt;
+		pthread_create(&pbt, NULL, pb_thread, NULL);
+	}
+	pthread_t gt;
+	pthread_create(&gt, NULL, gpu_thread, NULL);
 	xpc_connection_t listener = xpc_connection_create_mach_service("com.apple.BlueTool", dispatch_get_main_queue(), LISTENER);
 	if (!listener) {
 		printf("vince-bluetool: cannot create the service\n");

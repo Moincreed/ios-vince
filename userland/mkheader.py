@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""mkheader.py OUT.h BLUETOOL_BIN ORIGINAL_PLIST [P2PD_BIN]
+"""mkheader.py OUT.h BLUETOOL_BIN ORIGINAL_PLIST [P2PD_BIN [GPUTEST_BIN]]
 
 Writes the C header bsd/dev/vince_userland_data.h with
   vince_bluetool_bin         the stand-in for BlueTool built by .github/workflows/userland.yml
   vince_bluetool_plist_orig  the original launchd job file of com.apple.BlueTool (written back over an earlier fix-up)
   vince_p2pd_bin             the stand-in for wifip2pd (only when P2PD_BIN is given)
+  vince_gputest_bin          the GPU self test run by the BlueTool stand-in (only when GPUTEST_BIN is given)
 """
 import sys
 
@@ -28,5 +29,10 @@ if len(sys.argv) > 4:
     p2p = open(sys.argv[4], "rb").read()
     text += arr("vince_p2pd_bin", p2p) + "\n"
     print("p2pd", len(p2p))
+if len(sys.argv) > 5:
+    g = open(sys.argv[5], "rb").read()
+    text += arr("vince_gputest_bin", g) + "
+"
+    print("gputest", len(g))
 open(out, "w").write(text)
 print("bin", len(bin_bytes), "orig plist", len(orig))
