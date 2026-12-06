@@ -1,0 +1,509 @@
+diff --git a/bsd/dev/vince_ctl.c b/bsd/dev/vince_ctl.c
+--- a/bsd/dev/vince_ctl.c
++++ b/bsd/dev/vince_ctl.c
+@@ -1,12 +1,17 @@
+ /*
+- * VINCE: clean halt requested from the shim's USB monitor (it runs on CPU1 for the whole session).
++ * VINCE: restart and power off, and unattended test runs.
+  *
+- * The iOS root is a non-journaled HFS+ mounted read-write; every test boot used to end with a hard reset
+- * (shim `qf`), which left it dirty and, twice, corrupt. This thread watches one word in the shim-visible page
+- * at PA 0x913F0000 (outside XNU's RAM; the SMP marks live in the same page) and on 'HALT' runs
+- * reboot_kernel(RB_HALT): sync, process shutdown, root unmount (marks HFS clean), buffer drain, then halt.
+- * tools/vince_halt.py writes the word with the shim's `w`, waits for "syncing disks... done" in the console,
+- * then reboots with `qf`.
++ * Restart: iOS's restart and power off end in PEHaltRestart(), which had no platform driver behind it. Done here the way
++ * Linux does it: the kind of reset goes into the PMICs' PS_HOLD reset control, the boot mode (recovery) into the PON
++ * spare register that LK reads, then PS_HOLD is dropped.
++ *
++ * Test runs: a script in the unused part of userdata (19 GiB in, behind the 16 GiB root volume), written from recovery:
++ * a 512-byte header and 32-byte steps (taps, swipes, keys, screenshots). An armed script runs once; the phone then
++ * restarts into recovery, where the screenshots are read. If someone touches the screen or presses a key the run stops
++ * and the phone is theirs. The hardware watchdog restarts the phone if the kernel stops during a run; the boot after
++ * that finds the script still marked as running and goes to recovery.
++ *
++ * The iOS root is an HFS+ volume mounted read-write without a journal: reboot_kernel() syncs and unmounts it first.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ #include <sys/param.h>
+@@ -16,42 +21,321 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
++#include <libkern/libkern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int (*PE_halt_restart)(unsigned int);
++extern int vince_pmic_init(void);
++extern int vince_pmic_read(unsigned, unsigned, uint8_t *);
++extern int vince_pmic_write(unsigned, unsigned, uint8_t);
++extern int vince_mmc_part_read(const char *, uint64_t, uint32_t, void *);
++extern int vince_mmc_raw_write(uint64_t, uint32_t, const void *);
++extern void sweet_hid_key(int, int);
++extern void sweet_hid_touch(int, int, int, int);
++extern const void *vince_fb_pixels(uint32_t *, uint32_t *, uint32_t *);
++extern volatile uint32_t vince_user_input;      /* vince_input.c: touches and keys from the hardware */
+ void vince_ctl_start(void);
+ 
+-#define CTL_PAGE_PA     0x913F0000u
+-#define CTL_WORD        0xff8u
+-#define CTL_HALT        0x48414c54u     /* 'HALT', written by the shim */
+-#define CTL_SEEN        0x5345454eu     /* 'SEEN', written back here */
++/* ---- restart ---- */
++
++#define PSHOLD_PA       0x004ab000u
++#define PM8953_PON      0x008u          /* PPIDs: SID << 8 | peripheral */
++#define PMI8950_PON     0x208u
++#define PON_RST_TYPE    0x5au           /* PS_HOLD_RST_CTL */
++#define PON_RST_EN      0x5bu           /* PS_HOLD_RST_CTL2, bit 7 */
++#define PON_SPARE       0x8fu           /* bits 2-7: boot mode for LK */
++#define RST_SHUTDOWN    4u
++#define RST_HARD        7u
++#define MODE_NORMAL     0u
++#define MODE_RECOVERY   1u
++
++static volatile uint32_t ctl_mode = MODE_NORMAL;
++static vm_offset_t ctl_pshold;
++
++static void
++ctl_pon(unsigned ppid, uint8_t type)
++{
++	(void)vince_pmic_write(ppid, PON_RST_EN, 0);
++	delay(500);                     /* ten cycles of the PMIC's sleep clock */
++	(void)vince_pmic_write(ppid, PON_RST_TYPE, type);
++	(void)vince_pmic_write(ppid, PON_RST_EN, 0x80);
++}
++
++/* what LK starts after the next reset, whatever causes it */
++static void
++ctl_boot_mode(uint32_t mode)
++{
++	uint8_t v = 0;
+ 
+-static int ctl_chan;
+-static char ctl_msg[] = "vince: halt requested by the shim";
++	if (vince_pmic_init() == 0 && vince_pmic_read(PM8953_PON, PON_SPARE, &v) == 0) {
++		(void)vince_pmic_write(PM8953_PON, PON_SPARE, (uint8_t)((v & 3u) | mode << 2));
++	}
++}
++
++static void
++ctl_reset(uint32_t mode, bool off)
++{
++	ctl_boot_mode(mode);
++	if (vince_pmic_init() == 0) {
++		ctl_pon(PMI8950_PON, RST_SHUTDOWN);     /* it comes back with the PM8953 */
++		ctl_pon(PM8953_PON, off ? RST_SHUTDOWN : RST_HARD);
++	}
++	if (ctl_pshold) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)ctl_pshold = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		delay(2000000);
++	}
++}
++
++/* kPEHaltCPU 0, kPERestartCPU 1; the panic types keep the panic text on the screen, as before */
++static int
++ctl_halt_restart(unsigned int type)
++{
++	if (type > 1) {
++		return -1;
++	}
++	ctl_reset(ctl_mode, type == 0);
++	return -1;
++}
+ 
+ static void
+-ctl_thread(void *arg, wait_result_t result)
++ctl_sleep(uint32_t ms)
+ {
+-	(void)arg;
+-	(void)result;
+-	vm_offset_t page = ml_io_map(CTL_PAGE_PA, 0x1000);
+-	if (!page) {
+-		printf("VINCE CTL: mapping failed\n");
++	static int chan;
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++ctl_uptime_ms(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++/* ---- test runs ---- */
++
++#define VA_BASE         (19ull * 2097152ull)    /* sector of userdata */
++#define VA_STEPS        1024u
++#define VA_SHOTS        2048u                   /* first screenshot, sectors after VA_BASE */
++#define VA_FINGER       9                       /* the touch controller reports fingers 0-3 */
++#define VA_USER         6u                      /* this many hardware input reports: someone is there */
++
++enum { VA_OFF, VA_ARMED, VA_RUNNING, VA_DONE, VA_CRASHED, VA_USER_TOOK_OVER };
++
++struct va_head {
++	char magic[8];                  /* "VINCEAUT" */
++	uint32_t state, steps;
++	uint32_t step, shots;           /* where the run is */
++	uint32_t shot_sect;             /* sectors per screenshot, header sector included */
++	uint32_t w, h, stride;
++	uint32_t runs;
++	uint8_t pad[512 - 44];
++};
++
++struct va_step {
++	uint32_t op;                    /* VS_* */
++	uint32_t ms;                    /* wait after it */
++	int32_t x, y, x2, y2;           /* panel pixels (1080x2160) */
++	uint32_t arg;                   /* how long the finger or key is down, ms */
++	uint32_t pad;
++};
++
++enum { VS_WAIT = 1, VS_UPTIME, VS_TAP, VS_SWIPE, VS_KEY, VS_SHOT };
++
++static struct va_head va_head;
++static struct va_step va_steps[VA_STEPS];
++static uint32_t va_sector[128];
++static volatile uint32_t va_pet;        /* the watchdog is kept quiet until this uptime (s); 0 ends it */
++
++#define WDT_PA          0x0b017000u     /* apps processor watchdog, 32 kHz */
++#define WDT_RST         0x04u
++#define WDT_EN          0x08u
++#define WDT_BARK        0x10u
++#define WDT_BITE        0x14u
++
++static void
++va_watchdog(__unused void *arg, __unused wait_result_t wr)
++{
++	vm_offset_t w = ml_io_map(WDT_PA, 0x1000);
++
++	if (!w) {
+ 		return;
+ 	}
+-	volatile uint32_t *word = (volatile uint32_t *)(page + CTL_WORD);
+-	*word = 0;
+-	printf("VINCE CTL: waiting for a halt request at PA %#x\n", CTL_PAGE_PA + CTL_WORD);
++	*(volatile uint32_t *)(w + WDT_EN) = 0;
++	*(volatile uint32_t *)(w + WDT_BARK) = 30u * 32768u;
++	*(volatile uint32_t *)(w + WDT_BITE) = 31u * 32768u;
++	*(volatile uint32_t *)(w + WDT_RST) = 1;
++	*(volatile uint32_t *)(w + WDT_EN) = 1;
+ 	for (;;) {
+-		if (*word == CTL_HALT) {
+-			*word = CTL_SEEN;
+-			printf("VINCE CTL: halt requested by the shim\n");
+-			reboot_kernel(RB_HALT, ctl_msg);
++		uint32_t until = va_pet;
++
++		if (until == 0) {               /* the run is over, nobody restarts the phone any more */
++			*(volatile uint32_t *)(w + WDT_EN) = 0;
++			printf("VINCE AUTO: watchdog off\n");
++			return;
++		}
++		if (ctl_uptime_ms() / 1000 >= until) {
++			printf("VINCE AUTO: the shutdown hangs\n");
++			ctl_reset(MODE_RECOVERY, false);
++		} else {
++			*(volatile uint32_t *)(w + WDT_RST) = 1;
++		}
++		ctl_sleep(2000);
++	}
++}
++
++static void
++va_save(uint32_t state)
++{
++	va_head.state = state;
++	(void)vince_mmc_raw_write(VA_BASE, 1, &va_head);
++}
++
++static bool
++va_shot(uint32_t step)
++{
++	uint32_t w, h, stride;
++	const uint8_t *p = vince_fb_pixels(&w, &h, &stride);
++	uint32_t sect;
++	uint64_t at;
++
++	if (p == NULL) {
++		return false;
++	}
++	sect = (stride * h + 511) / 512;
++	if (va_head.shot_sect == 0) {
++		va_head.shot_sect = sect + 8;
++		va_head.w = w;
++		va_head.h = h;
++		va_head.stride = stride;
++	}
++	at = VA_BASE + VA_SHOTS + (uint64_t)va_head.shots * va_head.shot_sect;
++	bzero(va_sector, sizeof(va_sector));
++	va_sector[0] = 0x544f4853u;       /* "SHOT" */
++	va_sector[1] = step;
++	va_sector[2] = ctl_uptime_ms();
++	if (vince_mmc_raw_write(at, 1, va_sector)) {
++		return false;
++	}
++	for (uint32_t done = 0; done < sect;) {
++		uint32_t n = MIN(sect - done, 512u);
++
++		if (vince_mmc_raw_write(at + 8 + done, n, p + (uint64_t)done * 512)) {
++			return false;
++		}
++		done += n;
++	}
++	va_head.shots++;
++	return true;
++}
++
++static void
++va_swipe(const struct va_step *s)
++{
++	int n = (int)MAX(s->arg / 16, 1u);
++
++	sweet_hid_touch(VA_FINGER, 1, s->x, s->y);
++	for (int i = 1; i <= n; i++) {
++		ctl_sleep(16);
++		sweet_hid_touch(VA_FINGER, 1, s->x + (s->x2 - s->x) * i / n, s->y + (s->y2 - s->y) * i / n);
++	}
++	sweet_hid_touch(VA_FINGER, 0, s->x2, s->y2);
++}
++
++static void
++va_step(uint32_t i, const struct va_step *s)
++{
++	switch (s->op) {
++	case VS_UPTIME:
++		while (ctl_uptime_ms() < s->ms && vince_user_input < VA_USER) {
++			ctl_sleep(100);
++		}
++		return;
++	case VS_TAP:
++		sweet_hid_touch(VA_FINGER, 1, s->x, s->y);
++		ctl_sleep(s->arg ? s->arg : 80);
++		sweet_hid_touch(VA_FINGER, 0, s->x, s->y);
++		break;
++	case VS_SWIPE:
++		va_swipe(s);
++		break;
++	case VS_KEY:
++		sweet_hid_key(s->x, 1);
++		ctl_sleep(s->arg ? s->arg : 100);
++		sweet_hid_key(s->x, 0);
++		break;
++	case VS_SHOT:
++		printf("VINCE AUTO: step %u screenshot %u at %u ms: %s\n", i, va_head.shots, ctl_uptime_ms(),
++		    va_shot(i) ? "ok" : "failed");
++		break;
++	default:
++		break;
++	}
++	for (uint32_t left = s->ms; left && vince_user_input < VA_USER;) {
++		uint32_t n = MIN(left, 500u);
++
++		ctl_sleep(n);
++		left -= n;
++	}
++}
++
++static char ctl_msg[] = "vince: test run done";
++
++static void
++va_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	thread_t thread;
++
++	if (vince_mmc_part_read("userdata", VA_BASE, 1, &va_head) || memcmp(va_head.magic, "VINCEAUT", 8) != 0) {
++		return;
++	}
++	if (va_head.state == VA_RUNNING) {
++		printf("VINCE AUTO: the last run stopped at step %u, to recovery\n", va_head.step);
++		va_save(VA_CRASHED);
++		ctl_reset(MODE_RECOVERY, false);
++		return;
++	}
++	if (va_head.state != VA_ARMED || va_head.steps > VA_STEPS ||
++	    vince_mmc_part_read("userdata", VA_BASE + 1, (va_head.steps + 15) / 16, va_steps)) {
++		return;
++	}
++	va_head.step = va_head.shots = va_head.shot_sect = 0;
++	va_head.runs++;
++	va_save(VA_RUNNING);
++	ctl_boot_mode(MODE_RECOVERY);
++	printf("VINCE AUTO: test run %u, %u steps\n", va_head.runs, va_head.steps);
++	va_pet = ~0u;
++	if (kernel_thread_start(va_watchdog, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	vince_user_input = 0;
++	for (uint32_t i = 0; i < va_head.steps; i++) {
++		if (vince_user_input >= VA_USER) {
++			printf("VINCE AUTO: someone is using the phone, run stopped at step %u\n", i);
++			sweet_hid_touch(VA_FINGER, 0, 0, 0);
++			va_pet = 0;
++			ctl_boot_mode(MODE_NORMAL);
++			va_save(VA_USER_TOOK_OVER);
++			return;
+ 		}
+-		uint64_t deadline;
+-		clock_interval_to_deadline(250, NSEC_PER_MSEC, &deadline);
+-		(void)assert_wait_deadline(&ctl_chan, THREAD_UNINT, deadline);
+-		thread_block(THREAD_CONTINUE_NULL);
++		va_head.step = i;
++		va_save(VA_RUNNING);
++		va_step(i, &va_steps[i]);
+ 	}
++	printf("VINCE AUTO: run done at %u ms, %u screenshots, to recovery\n", ctl_uptime_ms(), va_head.shots);
++	ctl_sleep(6000);                /* the console log reaches the eMMC every 5 s */
++	va_save(VA_DONE);
++	ctl_mode = MODE_RECOVERY;
++	va_pet = ctl_uptime_ms() / 1000 + 60;   /* a shutdown that hangs ends in the watchdog */
++	(void)reboot_kernel(RB_AUTOBOOT, ctl_msg);
++	ctl_reset(MODE_RECOVERY, false);
+ }
+ 
+ void
+@@ -64,7 +348,10 @@ vince_ctl_start(void)
+ 		return;
+ 	}
+ 	started = true;
+-	if (kernel_thread_start(ctl_thread, NULL, &thread) == KERN_SUCCESS) {
++	ctl_pshold = ml_io_map(PSHOLD_PA, 0x1000);
++	(void)vince_pmic_init();
++	PE_halt_restart = ctl_halt_restart;
++	if (kernel_thread_start(va_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	} else {
+ 		printf("VINCE CTL: thread not started\n");
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -37,6 +37,9 @@ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void vince_input_start(void);
+ extern void vince_adreno_init(void);
+ 
++/* counts touches and keys from the hardware: an unattended test run (vince_ctl.c) stops when someone uses the phone */
++volatile uint32_t vince_user_input;
++
+ #define SPMI_CORE_PA    0x0200f000u
+ #define SPMI_CNFG_PA    0x0200a000u
+ #define SPMI_OBS_PA     0x02c00000u
+@@ -184,6 +187,7 @@ keys_thread(void *arg, wait_result_t result)
+ 			if ((k == 1 || ok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("VINCE INPUT: key %d %s\n", k, state[k] ? "down" : "up");
++				vince_user_input += 8;
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
+@@ -479,6 +483,7 @@ touch_thread(void *arg, wait_result_t result)
+ 				for (int i = 0; i < VINCE_TOUCH_FINGERS; i++) {
+ 					const uint8_t *p = d + 8 * i;
+ 					int down = p[0] == 1 || p[0] == 2;     /* finger, stylus */
++					vince_user_input += (uint32_t)down;
+ 					sweet_hid_touch(i, down, p[1] | p[2] << 8, p[3] | p[4] << 8);
+ 				}
+ 			}
+diff --git a/bsd/dev/vince_mmc.c b/bsd/dev/vince_mmc.c
+--- a/bsd/dev/vince_mmc.c
++++ b/bsd/dev/vince_mmc.c
+@@ -1098,6 +1098,31 @@ vince_mmc_part_read(const char *name, uint64_t rel, uint32_t n, void *dst)
+ 	return error;
+ }
+ 
++/*
++ * Write n sectors at partition-relative sector rel of userdata, for the test runs of vince_ctl.c: only between 19 GiB
++ * (the root volume ends at 16 GiB) and the console log.
++ */
++int vince_mmc_raw_write(uint64_t rel, uint32_t n, const void *src);
++
++int
++vince_mmc_raw_write(uint64_t rel, uint32_t n, const void *src)
++{
++	int error = 0;
++
++	if (!vm.ready || !vm.rw || rel < 19ull * 2097152ull || rel + n > vm.nsect - (VLOG_SECT + 1)) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&vince_mmc_lock);
++	for (uint32_t done = 0; !error && done < n;) {
++		uint32_t k = MIN(n - done, MAX_SECTORS);
++		memcpy(vince_mmc_bounce, (const uint8_t *)src + (uint64_t)done * SECTOR, (size_t)k * SECTOR);
++		error = mmc_write_sectors(rel + done, k);
++		done += k;
++	}
++	lck_mtx_unlock(&vince_mmc_lock);
++	return error;
++}
++
+ /* Root device for rd=mmcroot0, and the mmcprobe=1 check (IOFindBSDRoot). */
+ int vince_mmc_rootdev(dev_t *dev);
+ 
+diff --git a/bsd/dev/vince_pmic.c b/bsd/dev/vince_pmic.c
+--- a/bsd/dev/vince_pmic.c
++++ b/bsd/dev/vince_pmic.c
+@@ -24,7 +24,7 @@ static vm_offset_t pmic_core, pmic_cnfg;
+ static struct {
+ 	unsigned ppid;
+ 	vm_offset_t chan;
+-} pmic_chan[8];
++} pmic_chan[24];
+ static unsigned pmic_nchan;
+ static lck_grp_t *pmic_grp;
+ static lck_mtx_t *pmic_lock;
+@@ -224,7 +224,7 @@ vince_pmic_write(unsigned ppid, unsigned reg, uint8_t val)
+ 	static struct {
+ 		unsigned ppid;
+ 		vm_offset_t chan;
+-	} wchan[4];
++	} wchan[8];
+ 	static unsigned nw;
+ 	vm_offset_t chan = 0;
+ 	int r = -100;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -169,6 +169,25 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++static AppleCLCD *gVinceFB;
++
++/* the picture iOS drew last, 32 bits per pixel, for the screenshots of vince_ctl.c */
++extern "C" const void *vince_fb_pixels(uint32_t *w, uint32_t *h, uint32_t *stride);
++
++extern "C" const void *
++vince_fb_pixels(uint32_t *w, uint32_t *h, uint32_t *stride)
++{
++	if (gVinceFB == NULL || gVinceFB->fPanelBpp != 3) {
++		return NULL;
++	}
++	*w = gVinceFB->fShadowW;
++	*h = gVinceFB->fShadowH;
++	*stride = gVinceFB->fRowBytes;
++	return (const void *)gVinceFB->fPixels;
++}
++#endif
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -294,6 +313,9 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ #endif
+ 	armVsync();
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	gVinceFB = this;
++#endif
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
