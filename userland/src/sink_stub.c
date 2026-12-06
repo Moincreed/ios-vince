@@ -8,6 +8,10 @@
  * job and drops each connection at once, as vince-p2pd does for wifip2pd, so clients get an immediate error instead
  * of waiting, and launchd sees a job that stays up.
  *
+ * The same stand-in also runs the jobs of fairplayd.H2 (/usr/libexec/vincefpd2: FairPlay needs keys this phone does not
+ * have, it crashed and was restarted 167 times in one boot because its job is KeepAlive) and lskdd
+ * (/usr/libexec/vlskd: exited and was started again 1095 times in one boot).
+ *
  * Which job it stands in for comes from argv[0].
  */
 #include <dispatch/dispatch.h>
@@ -55,6 +59,18 @@ static const char *const duet_services[] = {
 	NULL
 };
 
+static const char *const fairplay_services[] = {
+	"com.apple.fairplayd",
+	"com.apple.fairplayd.versioned",
+	"com.apple.unfreed",
+	NULL
+};
+
+static const char *const lskdd_services[] = {
+	"com.apple.lskdd",
+	NULL
+};
+
 static void
 sink(const char *name)
 {
@@ -85,6 +101,10 @@ main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc > 0 && strstr(argv[0], "duetx")) {
 		list = duet_services;
+	} else if (argc > 0 && strstr(argv[0], "vincefpd")) {
+		list = fairplay_services;
+	} else if (argc > 0 && strstr(argv[0], "vlskd")) {
+		list = lskdd_services;
 	}
 	printf("vince-sink: standing in for %s\n", argc > 0 ? argv[0] : "?");
 	for (; list && *list; list++) {
