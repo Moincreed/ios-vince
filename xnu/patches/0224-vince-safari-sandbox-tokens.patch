@@ -1,0 +1,273 @@
+xnu: 0224 vince: install Safari's missing files; sandbox extension tokens
+
+The root image was built with the update ramdisk in place of the App cryptex,
+so Safari's history, bookmark and password daemons were missing and Safari
+froze at the first page. They are unpacked once from a second archive behind
+the root volume.
+
+Sandbox extension tokens are issued (and accepted) instead of refused, for
+Photos, Contacts and TCC; app extensions get a container path for themselves.
+
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -377,11 +377,11 @@ vf_package(void)
+ }
+ 
+ /*
+- * Apple's removable apps (Weather, Calendar, Notes, ...), lost when installd could not install the staged copies: they
+- * are unpacked into /Applications once, from an archive in the part of userdata behind the 16 GiB root volume.
+- * A 512-byte header, a table of 256-byte entries (directories before what is in them), the files.
++ * Files missing from the root, each set unpacked once from an archive in the part of userdata behind the 16 GiB root
++ * volume: a 512-byte header, a table of 256-byte entries (directories before what is in them), the files.
+  */
+-#define VF_ARC_SECT     (17ull * 2097152ull)
++#define VF_ARC_APPS     (17ull * 2097152ull)    /* Apple's removable apps, lost when installd could not install them */
++#define VF_ARC_SAFARI   (18ull * 2097152ull)    /* the App cryptex: Safari's daemons and settings */
+ #define VF_ARC_CHUNK    (1024u * 1024u)
+ 
+ struct vf_arc_head {
+@@ -397,7 +397,7 @@ struct vf_arc_entry {
+ _Static_assert(sizeof(struct vf_arc_entry) == 256, "entry size");
+ 
+ static int
+-vf_unpack_file(const struct vf_arc_entry *e, uint8_t *buf)
++vf_unpack_file(uint64_t base, const struct vf_arc_entry *e, uint8_t *buf)
+ {
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+@@ -411,7 +411,7 @@ vf_unpack_file(const struct vf_arc_entry *e, uint8_t *buf)
+ 		uint32_t n = MIN(e->len - done, VF_ARC_CHUNK);
+ 
+ 		resid = 0;
+-		err = vince_mmc_part_read("userdata", VF_ARC_SECT + e->sect + done / 512, (n + 511) / 512, buf);
++		err = vince_mmc_part_read("userdata", base + e->sect + done / 512, (n + 511) / 512, buf);
+ 		if (err == 0) {
+ 			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)n, (off_t)done, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC,
+ 			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+@@ -427,9 +427,8 @@ vf_unpack_file(const struct vf_arc_entry *e, uint8_t *buf)
+ 
+ /* returns 1 when the archive was unpacked now */
+ static int
+-vf_apps(void)
++vf_archive(uint64_t base, const char *marker)
+ {
+-	static const char marker[] = "/private/var/db/vince-apps";
+ 	struct vf_arc_head *h = kalloc_data(512, Z_WAITOK | Z_ZERO);
+ 	struct vf_arc_entry *t = NULL;
+ 	uint8_t *buf = NULL;
+@@ -442,36 +441,36 @@ vf_apps(void)
+ 	if (h == NULL) {
+ 		return 0;
+ 	}
+-	if (vince_mmc_part_read("userdata", VF_ARC_SECT, 1, h) != 0 || memcmp(h->magic, "VINCEAPP", 8) != 0 ||
++	if (vince_mmc_part_read("userdata", base, 1, h) != 0 || memcmp(h->magic, "VINCEAPP", 8) != 0 ||
+ 	    h->count == 0 || h->count > 20000 || vf_same(marker, &h->id, sizeof(h->id))) {
+ 		goto out;
+ 	}
+ 	tsize = ((size_t)h->count * sizeof(*t) + 511) & ~(size_t)511;
+ 	t = kalloc_data(tsize, Z_WAITOK);
+ 	buf = kalloc_data(VF_ARC_CHUNK, Z_WAITOK);
+-	if (t == NULL || buf == NULL || vince_mmc_part_read("userdata", VF_ARC_SECT + 1, (uint32_t)(tsize / 512), t) != 0) {
++	if (t == NULL || buf == NULL || vince_mmc_part_read("userdata", base + 1, (uint32_t)(tsize / 512), t) != 0) {
+ 		goto out;
+ 	}
+ 	SHA256_Init(&c);
+ 	SHA256_Update(&c, t, (size_t)h->count * sizeof(*t));
+ 	SHA256_Final(sha, &c);
+ 	if (memcmp(sha, h->sha, sizeof(sha)) != 0) {
+-		printf("VINCE ROOTFIX: app archive table damaged\n");
++		printf("VINCE ROOTFIX: archive table damaged (%s)\n", marker);
+ 		goto out;
+ 	}
+-	printf("VINCE ROOTFIX: unpacking apps, %u entries\n", h->count);
++	printf("VINCE ROOTFIX: unpacking %u entries (%s)\n", h->count, marker);
+ 	for (uint32_t i = 0; i < h->count; i++) {
+ 		int err;
+ 
+ 		t[i].path[sizeof(t[i].path) - 1] = 0;
+-		if (strncmp(t[i].path, "/Applications/", 14) != 0) {
++		if (t[i].path[0] != '/' || strnstr(t[i].path, "/../", sizeof(t[i].path)) != NULL) {
+ 			continue;
+ 		}
+ 		if (t[i].dir) {
+ 			err = vince_vfs_mkdir(t[i].path, (int)(t[i].mode & 0777));
+ 			err = err == EEXIST ? 0 : err;
+ 		} else {
+-			err = vf_unpack_file(&t[i], buf);
++			err = vf_unpack_file(base, &t[i], buf);
+ 		}
+ 		if (err) {
+ 			if (failed++ == 0) {
+@@ -486,7 +485,7 @@ vf_apps(void)
+ 	if (failed == 0) {
+ 		ok = vf_write(marker, &h->id, sizeof(h->id), 0644) == 0;
+ 	}
+-	printf("VINCE ROOTFIX: apps unpacked, %u failed (first error %d), marker %d\n", failed, first, ok);
++	printf("VINCE ROOTFIX: unpacked, %u failed (first error %d), marker %d\n", failed, first, ok);
+ out:
+ 	if (buf) {
+ 		kfree_data(buf, VF_ARC_CHUNK);
+@@ -638,8 +637,13 @@ vince_rootfix(void)
+ 		e2 = vf_write("/private/preboot/Cryptexes/App/System/Library/FeatureFlags/Domain/ExtensionKit.plist", flags,
+ 		    sizeof(flags) - 1, 0644);
+ 		printf("VINCE ROOTFIX: extension cache signing off %d / %d\n", e1, e2);
+-		/* new apps in /Applications: the same once more */
+-		int apps = vf_apps();
++		/*
++		 * Safari froze at the first page: -[WBSHistoryItem lastVisit] waits on the main thread for com.apple.Safari.History,
++		 * whose program was missing, the root image having been built with the update ramdisk in place of the App cryptex.
++		 */
++		(void)vf_archive(VF_ARC_SAFARI, "/private/var/db/vince-safari");
++		/* new apps in /Applications: the LaunchServices database once more */
++		int apps = vf_archive(VF_ARC_APPS, "/private/var/db/vince-apps");
+ 
+ 		if (!apps && vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
+ 			vnode_put(vp);
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -29,11 +29,14 @@
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
++#include <sys/param.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
++#include <kern/kalloc.h>
++#include <os/atomic_private.h>
+ #include <security/mac_policy.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+@@ -279,14 +282,101 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * launchd reports mach lookups as "error = 159: Sandbox restriction"
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+- * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * (checks allow, profile init is accepted); container paths fail with
++ * ENOENT, except that an app extension gets one for itself (PlugInKit stops
++ * extensions without: "plugin has invalid sandbox or container"). The first
+  * use of each operation number is logged.
++ *
++ * Extension tokens: a process may hand out access to a file or service as
++ * a string that another one consumes. There is nothing to extend, but the
++ * string must exist: without one tccd cannot answer for Photos (assetsd
++ * aborts in "Activate TCC"), Contacts and others. Issue one in the form the
++ * real sandbox uses, and accept any.
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++#define SWEET_SB_TOKEN_MAX      0x800   /* libsystem_sandbox's buffer */
++#define SWEET_SB_CLASS_MAX      256
++
++static int
++sweet_sandbox_issue(user_addr_t arg)
++{
++	static uint64_t serial = 1;
++	uint64_t a[5];          /* class, type, data, flags, token buffer; then pid and pid version */
++	char *buf, *class, *data;
++	size_t n = 0;
++	int len, err;
++
++	err = copyin(arg, a, sizeof(a));
++	if (err) {
++		return err;
++	}
++	buf = kalloc_data(SWEET_SB_TOKEN_MAX + SWEET_SB_CLASS_MAX + MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	class = buf + SWEET_SB_TOKEN_MAX;
++	data = class + SWEET_SB_CLASS_MAX;
++	if (a[0]) {
++		err = copyinstr((user_addr_t)a[0], class, SWEET_SB_CLASS_MAX, &n);
++	}
++	if (err == 0 && a[2]) {
++		err = copyinstr((user_addr_t)a[2], data, MAXPATHLEN, &n);
++	}
++	if (err == 0) {
++		len = snprintf(buf, SWEET_SB_TOKEN_MAX, "%064d;00;00000000;00000000;00000000;%016llx;%s;%02llx;%s", 0,
++		    os_atomic_inc_orig(&serial, relaxed), class, a[1] & 0xff, data);
++		err = len < SWEET_SB_TOKEN_MAX ? copyout(buf, (user_addr_t)a[4], (size_t)len + 1) : ENAMETOOLONG;
++	}
++	kfree_data(buf, SWEET_SB_TOKEN_MAX + SWEET_SB_CLASS_MAX + MAXPATHLEN);
++	return err;
++}
++
++static int
++sweet_sandbox_consume(user_addr_t arg)
++{
++	static uint64_t handle = 1;
++	uint64_t a[3];          /* token, its size, where to put the handle */
++	uint64_t h;
++	int err = copyin(arg, a, sizeof(a));
++
++	if (err) {
++		return err;
++	}
++	h = os_atomic_inc_orig(&handle, relaxed);
++	return copyout(&h, (user_addr_t)a[2], sizeof(h));
++}
++
++static int
++sweet_sandbox_container(struct proc *p, user_addr_t arg)
++{
++	static const char home[] = "/private/var/mobile";
++	uint64_t a[4];          /* pid, pid version, buffer, its size */
++	vnode_t vp;
++	char *path;
++	int len = MAXPATHLEN, err;
++
++	err = copyin(arg, a, sizeof(a));
++	if (err) {
++		return err;
++	}
++	err = ENOENT;
++	if ((int)a[0] != proc_pid(p) || a[3] < sizeof(home) || (vp = proc_getexecutablevnode(p)) == NULLVP) {
++		return err;
++	}
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (path != NULL) {
++		if (vn_getpath(vp, path, &len) == 0 && strnstr(path, ".appex/", MAXPATHLEN) != NULL) {
++			err = copyout(home, (user_addr_t)a[2], sizeof(home));
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	vnode_put(vp);
++	return err;
++}
++
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -295,9 +385,12 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 5:
++		return sweet_sandbox_issue(arg);
++	case 6:
++		return sweet_sandbox_consume(arg);
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
++		return sweet_sandbox_container(p, arg);
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+@@ -346,6 +439,8 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ 	case PRIV_NET_PRIVILEGED_SERVER_ACCESS:
+ 	case PRIV_NET_VALIDATED_RESOLVER:
+ 	case PRIV_NET_CUSTOM_PROTOCOL:
++	/* 0224: proc_info about other users' processes, as Apple's daemons do */
++	case PRIV_GLOBAL_PROC_INFO:
+ 		return 0;
+ 	default:
+ 		break;
