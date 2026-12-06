@@ -1,0 +1,41 @@
+name: metal
+
+# First stage of the Metal driver: Mesa's freedreno (Adreno 506) for iOS arm64 on a libdrm that talks to the kernel's
+# VinceGPU client. Built from Open Mapple's GPU trees (GPL-3.0 / MIT, see their NOTICE; based on viva-gpu by Nicola
+# Leone Ciardi - https://github.com/Nik300/viva-gpu). The log and libraries go to the branch metal-builds.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/metal.yml"
+      - "metal/**"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      MALI_REV: f893fed9bd8ff26daf1a3303e42b96ac29335b8b
+      ADRENO_REV: 10f8d0490838e9ce5f2840347d6869eb152795c4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        continue-on-error: true
+        run: bash metal/build.sh
+      - name: Publish to metal-builds branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/pub" && cd "$RUNNER_TEMP/pub"
+          cp "$RUNNER_TEMP"/metal/out/* . 2>/dev/null || true
+          git init -q -b metal-builds
+          echo "${{ github.sha }}" > SOURCE_COMMIT
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "metal for ${{ github.sha }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" metal-builds
