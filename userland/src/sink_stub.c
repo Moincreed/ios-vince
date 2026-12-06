@@ -12,6 +12,9 @@
  * have, it crashed and was restarted 167 times in one boot because its job is KeepAlive) and lskdd
  * (/usr/libexec/vlskd: exited and was started again 1095 times in one boot).
  *
+ * And vmd (voicemail: spins without a SIM, 165 s of CPU in 11 minutes; /usr/libexec/vsvmd) and axassetsd (starts speech
+ * extensions that crash, over and over; /usr/libexec/vsaxas).
+ *
  * Which job it stands in for comes from argv[0].
  */
 #include <dispatch/dispatch.h>
@@ -71,6 +74,16 @@ static const char *const lskdd_services[] = {
 	NULL
 };
 
+static const char *const vmd_services[] = {
+	"com.apple.voicemail.vmd",
+	NULL
+};
+
+static const char *const axassets_services[] = {
+	"com.apple.accessibility.axassetsd.service",
+	NULL
+};
+
 static void
 sink(const char *name)
 {
@@ -105,6 +118,10 @@ main(int argc, char **argv)
 		list = fairplay_services;
 	} else if (argc > 0 && strstr(argv[0], "vlskd")) {
 		list = lskdd_services;
+	} else if (argc > 0 && strstr(argv[0], "vsvmd")) {
+		list = vmd_services;
+	} else if (argc > 0 && strstr(argv[0], "vsaxas")) {
+		list = axassets_services;
 	}
 	printf("vince-sink: standing in for %s\n", argc > 0 ? argv[0] : "?");
 	for (; list && *list; list++) {

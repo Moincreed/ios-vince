@@ -1,0 +1,124 @@
+xnu: 0222 vince: wallpaper, vmd and axassetsd stand-ins
+
+The boot package may now bring files for directories that do not exist yet
+(a wallpaper that fits this screen). PosterBoard's store of the solid black one
+is moved aside once. The vmd and axassetsd jobs run stand-ins.
+
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -21,6 +21,8 @@
+ 
+ void vince_rootfix(void);
+ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++extern int vince_vfs_rename(const char *from, const char *to);
++extern int vince_vfs_mkdir(const char *path, int mode);
+ extern int vince_mmc_part_read(const char *name, uint64_t rel, uint32_t n, void *dst);
+ 
+ static int
+@@ -312,6 +314,18 @@ struct vf_pkg {
+ };
+ _Static_assert(sizeof(struct vf_pkg) <= 2048, "table size");
+ 
++static int
++vf_exists(const char *path)
++{
++	vnode_t vp = NULLVP;
++
++	if (vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	vnode_put(vp);
++	return 1;
++}
++
+ static int
+ vf_package(void)
+ {
+@@ -345,6 +359,12 @@ vf_package(void)
+ 			SHA256_Init(&c);
+ 			SHA256_Update(&c, buf, t->f[i].len);
+ 			SHA256_Final(sha, &c);
++			for (char *s = t->f[i].path + 1; (s = strchr(s, '/')) != NULL; *s++ = '/') {
++				*s = 0;
++				if (!vf_exists(t->f[i].path)) {
++					(void)vince_vfs_mkdir(t->f[i].path, 0755);
++				}
++			}
+ 			err = memcmp(sha, t->f[i].sha, sizeof(sha)) ? EBADMSG :
+ 			    vf_write(t->f[i].path, buf, t->f[i].len, (int)(t->f[i].mode & 0777));
+ 		}
+@@ -505,5 +525,39 @@ vince_rootfix(void)
+ 			printf("VINCE ROOTFIX: LaunchServices database deleted %d / %d, marker %d\n", e1, e2, e3);
+ 		}
+ 	}
++	/*
++	 * vmd (voicemail) spins without a SIM: 165 s of CPU in 11 minutes. axassetsd starts speech extensions that crash, each
++	 * with a crash report, over and over. Their jobs run vince-sink, which comes with the boot package; same-length
++	 * paths again (the extra slashes are padding). Only once the stand-ins are there.
++	 */
++	{
++		static const uint8_t prefix63[] = { 0x5f, 0x10, 63 };
++		static const uint8_t prefix75[] = { 0x5f, 0x10, 75 };
++
++		e1 = e2 = 0;
++		if (vf_exists("/usr/libexec/vsvmd") && vf_exists("/usr/libexec/vsaxas")) {
++			e1 = vf_patch_string("/System/Library/xpc/launchd.plist", prefix63, sizeof(prefix63),
++			    "/System/Library/PrivateFrameworks/VisualVoicemail.framework/vmd",
++			    "/usr/libexec//////////////////////////////////////////////vsvmd");
++			e2 = vf_patch_string("/System/Library/xpc/launchd.plist", prefix75, sizeof(prefix75),
++			    "/System/Library/PrivateFrameworks/AXAssetLoader.framework/Support/axassetsd",
++			    "/usr/libexec/////////////////////////////////////////////////////////vsaxas");
++		}
++		printf("VINCE ROOTFIX: vmd / axassetsd stand-ins, launchd cache: %d / %d replaced\n", e1, e2);
++	}
++	/*
++	 * Wallpaper: no Apple wallpaper on this root fits the 414x896@2x screen, so WallpaperKit made up a solid black one
++	 * (identifier 400) and PosterBoard stored it. The boot package adds a picture with that identifier, for any screen. Once,
++	 * move PosterBoard's store (with its black snapshots) aside; it makes a new one.
++	 */
++	{
++#define VF_POSTERS "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"
++		static const char aside[] = VF_POSTERS ".vince-bak2";
++
++		if (vf_exists("/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/400.Vince.wallpaper/"
++		    "default@2x.jpg") && !vf_exists(aside)) {
++			printf("VINCE ROOTFIX: poster store moved aside: %d\n", vince_vfs_rename(VF_POSTERS, aside));
++		}
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9683,6 +9683,30 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++/* for the root fix-ups (bsd/dev/vince_rootfix.c): kernel strings, kernel credentials */
++int vince_vfs_rename(const char *from, const char *to);
++int vince_vfs_mkdir(const char *path, int mode);
++static int mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd, enum uio_seg segflg);
++
++int
++vince_vfs_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0);
++}
++
++int
++vince_vfs_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++#endif /* ARM64_BOARD_CONFIG_VINCE */
++
+ int
+ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
+ {
