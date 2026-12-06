@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -508,6 +508,23 @@ vince_rootfix(void)
+ 	if (!PE_parse_boot_argn("vincefix", arg, sizeof(arg)) || strcmp(arg, "bluetool") != 0) {
+ 		return;
+ 	}
++	/*
++	 * The update ramdisk that went into the root image left libdispatch on the disk. dyld prefers it to the shared cache's
++	 * (the one library it lets a file replace), so every process redirected all the pointers to libdispatch in the cache's
++	 * constant data: a slow start and megabytes of private memory, each. Boot-arg vincedispatch=1 puts the file back.
++	 */
++	{
++		static const char disp[] = "/usr/lib/system/libdispatch.dylib";
++		static const char off[] = "/usr/lib/system/libdispatch.dylib.vince-off";
++		uint32_t back = 0;
++
++		(void)PE_parse_boot_argn("vincedispatch", &back, sizeof(back));
++		if (!back && vf_exists(disp)) {
++			printf("VINCE ROOTFIX: libdispatch file out of the way: %d\n", vince_vfs_rename(disp, off));
++		} else if (back && !vf_exists(disp) && vf_exists(off)) {
++			printf("VINCE ROOTFIX: libdispatch file back: %d\n", vince_vfs_rename(off, disp));
++		}
++	}
+ 	e1 = vf_write("/usr/sbin/vince-bt", vince_bluetool_bin, vince_bluetool_bin_len, 0755);
+ 	e2 = vf_write("/System/Library/LaunchDaemons/com.apple.BlueTool.plist", vince_bluetool_plist_orig,
+ 	    vince_bluetool_plist_orig_len, 0644);
