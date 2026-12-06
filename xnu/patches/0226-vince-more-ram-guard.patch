@@ -1,0 +1,377 @@
+diff --git a/bsd/dev/vince_ctl.c b/bsd/dev/vince_ctl.c
+--- a/bsd/dev/vince_ctl.c
++++ b/bsd/dev/vince_ctl.c
+@@ -22,6 +22,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern int (*PE_halt_restart)(unsigned int);
+@@ -191,6 +192,27 @@ va_watchdog(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * vinceguard=1: start.s turned the watchdog on and set the boot mode to recovery, for a kernel that stops before it gets
++ * here. This one got here.
++ */
++static void
++va_guard_off(void)
++{
++	uint32_t on = 0;
++	vm_offset_t w;
++
++	if (!PE_parse_boot_argn("vinceguard", &on, sizeof(on)) || !on) {
++		return;
++	}
++	w = ml_io_map(WDT_PA, 0x1000);
++	if (w) {
++		printf("VINCE CTL: early watchdog was %s, off now\n", *(volatile uint32_t *)(w + WDT_EN) ? "on" : "off");
++		*(volatile uint32_t *)(w + WDT_EN) = 0;
++	}
++	ctl_boot_mode(MODE_NORMAL);
++}
++
+ static void
+ va_save(uint32_t state)
+ {
+@@ -293,6 +315,7 @@ va_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	thread_t thread;
+ 
++	va_guard_off();
+ 	if (vince_mmc_part_read("userdata", VA_BASE, 1, &va_head) || memcmp(va_head.magic, "VINCEAUT", 8) != 0) {
+ 		return;
+ 	}
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2689,7 +2689,11 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	_vm_object_allocate(mem_size + vince_low_size, pmap_object);
++#else
+ 	_vm_object_allocate(mem_size, pmap_object);
++#endif
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+@@ -7466,6 +7470,11 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ 	if (ptoa(first) >= vm_last_phys) {
+ 		return FALSE;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (ptoa(first) < vince_low_phys + vince_low_size && ptoa(last) >= vince_low_phys) {
++		return TRUE;
++	}
++#endif
+ 	if (ptoa(last) < vm_first_phys) {
+ 		return FALSE;
+ 	}
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -615,8 +615,13 @@ pmap_data_bootstrap(void)
+ 	 * To do this, start by calculating the number of leaf page tables that are
+ 	 * needed to cover all of kernel-managed physical memory.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	const vm_size_t managed_size = mem_size + vince_low_size;
++#else
++	const vm_size_t managed_size = mem_size;
++#endif
+ 	const uint32_t num_leaf_page_tables =
+-	    (uint32_t)(mem_size / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
++	    (uint32_t)(managed_size / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
+ 
+ 	/**
+ 	 * There should be one PTD per page table (times 2 since we want twice the
+@@ -631,7 +636,7 @@ pmap_data_bootstrap(void)
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+ 	/* Number of VM pages that span all of kernel-managed memory. */
+-	const unsigned int npages = (unsigned int)atop(mem_size);
++	const unsigned int npages = (unsigned int)atop(managed_size);
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1221,8 +1226,13 @@ pmap_enqueue_pages(vm_page_t mem)
+ 	vm_page_t m_prev;
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++		const vm_object_offset_t offset =
++		    (vm_object_offset_t)ptoa(pa_index((pmap_paddr_t)ptoa(VM_PAGE_GET_PHYS_PAGE(mem))));
++#else
+ 		const vm_object_offset_t offset =
+ 		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++#endif
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1545,7 +1555,11 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++		mem = vm_page_lookup(pmap_object, (vm_object_offset_t)ptoa(pa_index(pa)));
++#else
+ 		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++#endif
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -74,6 +74,11 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (pa - vince_low_phys < vince_low_size) {
++		return true;
++	}
++#endif
+ 	return (pa >= vm_first_phys) && (pa < vm_last_phys);
+ }
+ 
+@@ -97,6 +102,12 @@ pa_valid(pmap_paddr_t pa)
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	/* the RAM below gPhysBase comes after the rest */
++	if (pa < vm_first_phys) {
++		return (unsigned int)atop(vm_last_phys - vm_first_phys + pa - vince_low_phys);
++	}
++#endif
+ 	return (unsigned int)atop(pa - vm_first_phys);
+ }
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -362,6 +362,20 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++/*
++ * XNU's RAM starts at 0xa0000000, where the kernel is loaded. From there down to 0x84a00000 is memory of TrustZone, the
++ * modem, Wi-Fi and the panel, with some RAM in between; below that it is all RAM, of which the Wi-Fi and GPU drivers use
++ * 0x47400000..0x479fffff for their buffers. The part above those is mapped here as well, at the end of the physical
++ * aperture, and given to the VM in arm_vm_prot_finalize(). The pmap's tables have its pages after those of the rest
++ * (pa_index()). Boot-arg vincelow=0 turns it off.
++ */
++#define VINCE_LOW_START 0x48000000ul
++#define VINCE_LOW_END   0x84a00000ul
++SECURITY_READ_ONLY_LATE(unsigned long) vince_low_phys = VINCE_LOW_START;
++SECURITY_READ_ONLY_LATE(unsigned long) vince_low_size = 0;
++#endif
++
+ #define PTOV_TABLE_SIZE 8
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+@@ -1117,7 +1131,11 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 
+ 			tte2 = arm_kva_to_tte(align_start);
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++			if (((pa >= gPhysBase) && (pa < real_avail_end)) || (pa - vince_low_phys < vince_low_size)) {
++#else
+ 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++#endif
+ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+ 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+ 				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+@@ -1603,6 +1621,14 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (vince_low_size != 0) {
++		static_assert(((VINCE_LOW_START | VINCE_LOW_END) & ARM_TT_L2_OFFMASK) == 0, "mapped with blocks only");
++		arm_vm_physmap_slide(temp_ptov_table, vince_low_phys - gPhysBase + gVirtBase, vince_low_size, AP_RWNA,
++		    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	}
++#endif
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1652,6 +1678,22 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	arm64_replace_bootstack(&BootCpuData);
+ 	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), segSizeBOOTDATA);
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (vince_low_size != 0) {
++		unsigned int n = (unsigned int)atop(vince_low_size), before = vm_page_free_count;
++		uint64_t t0 = mach_absolute_time(), ns;
++
++		vm_page_create((ppnum_t)atop(vince_low_phys), (ppnum_t)atop(vince_low_phys) + n);
++		vm_page_lockspin_queues();
++		vm_page_wire_count -= n;
++		vm_page_wire_count_initial -= n;
++		vm_page_unlock_queues();
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		printf("VINCE: RAM at 0x%lx, %lu MB, in use as well (%llu ms): %u -> %u free pages\n", vince_low_phys,
++		    vince_low_size >> 20, ns / NSEC_PER_MSEC, before, vm_page_free_count);
++	}
++#endif
++
+ #if __ARM_KERNEL_PROTECT__
+ 	arm_vm_populate_kernel_el0_mappings();
+ #endif /* __ARM_KERNEL_PROTECT__ */
+@@ -1915,6 +1957,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	physmap_base = phystokv(args->topOfKernelData);
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	uint32_t vincelow = 1;
++	(void)PE_parse_boot_argn("vincelow", &vincelow, sizeof(vincelow));
++	vince_low_size = vincelow ? VINCE_LOW_END - VINCE_LOW_START : 0;
++#endif
++
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
+@@ -1937,6 +1985,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #else
+ 	static_memory_end = physmap_base + mem_size + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
+ 	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	static_memory_end += vince_low_size;
++	physmap_end += vince_low_size;
++#endif
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2262,6 +2314,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	sane_size += vince_low_size;
++	max_mem += vince_low_size;
++	max_mem_actual += vince_low_size;
++#endif
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -624,6 +624,89 @@ LEXT(start_first_cpu)
+ #if defined(VINCE)
+ 	/* Stage 0: white 48x32 band on Vince 1080x2160 24bpp screen (0x90001000) */
+ 	VINCE_STAGE_MARK 0xff, 0xff, 0xff, 0
++
++	/*
++	 * vinceguard=1 in the boot args: a kernel that stops before its drivers run brings the phone back to recovery by itself.
++	 * The MMU is still off here. Starts the apps processor's watchdog (31 s), and sets the boot mode that LK reads after the
++	 * reset, in the PM8953's PON spare register, to recovery. vince_ctl.c takes both back.
++	 */
++	adr		x0, Lvince_guard_arg
++	add		x1, x20, #108						// boot_args.CommandLine
++	mov		x2, #(608 - 16)
++Lvince_guard_find:
++	mov		x3, #0
++Lvince_guard_cmp:
++	ldrb	w4, [x0, x3]
++	cbz		w4, Lvince_guard_start
++	ldrb	w5, [x1, x3]
++	add		x3, x3, #1
++	cmp		w4, w5
++	b.eq	Lvince_guard_cmp
++	add		x1, x1, #1
++	subs	x2, x2, #1
++	b.ne	Lvince_guard_find
++	b		Lvince_guard_done
++Lvince_guard_arg:
++	.asciz	"vinceguard=1"
++	.align	2
++Lvince_guard_start:
++	MOV32	x0, 0x0b017000						// watchdog, 32768 Hz
++	str		wzr, [x0, #0x08]					// off
++	MOV32	x1, 0xf0000
++	str		w1, [x0, #0x10]						// bark: 30 s
++	MOV32	x1, 0xf8000
++	str		w1, [x0, #0x14]						// bite: 31 s
++	mov		w1, #1
++	str		w1, [x0, #0x04]						// from now
++	str		w1, [x0, #0x08]						// on
++
++	MOV32	x0, 0x0200f800						// SPMI arbiter: which channel is PPID 0x008 (PM8953 PON)
++	mov		x1, #0
++Lvince_guard_chan:
++	ldr		w2, [x0, x1, lsl #2]
++	ubfx	w3, w2, #8, #12
++	cmp		w3, #8
++	b.eq	Lvince_guard_owner
++	add		x1, x1, #1
++	cmp		x1, #256
++	b.ne	Lvince_guard_chan
++	b		Lvince_guard_done
++Lvince_guard_owner:
++	MOV32	x0, 0x0200a700
++	ldr		w2, [x0, x1, lsl #2]
++	tst		w2, #7
++	b.ne	Lvince_guard_done					// not ours
++	MOV32	x0, 0x02c00000						// read register 0x8f
++	add		x0, x0, x1, lsl #15
++	MOV32	x2, 0x080008f0
++	str		w2, [x0]
++	mov		x3, #0x10000
++Lvince_guard_read:
++	ldr		w2, [x0, #0x08]
++	tst		w2, #0xf
++	b.ne	Lvince_guard_write
++	subs	x3, x3, #1
++	b.ne	Lvince_guard_read
++	b		Lvince_guard_done
++Lvince_guard_write:
++	tbz		w2, #0, Lvince_guard_done			// the read failed
++	ldr		w4, [x0, #0x18]
++	and		w4, w4, #3
++	orr		w4, w4, #4							// bits 2-7: 1, recovery
++	MOV32	x0, 0x02400000
++	add		x0, x0, x1, lsl #15
++	str		w4, [x0, #0x10]
++	mov		w2, #0x8f0
++	str		w2, [x0]
++	mov		x3, #0x10000
++Lvince_guard_wait:
++	ldr		w2, [x0, #0x08]
++	tst		w2, #0xf
++	b.ne	Lvince_guard_done
++	subs	x3, x3, #1
++	b.ne	Lvince_guard_wait
++Lvince_guard_done:
++	dsb		sy
+ #elif defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+ 	MOV64	x0, (0x9c000000 + 2368 * 4320)
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -289,7 +289,15 @@ extern int PAGE_SHIFT_CONST;
+  */
+ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++/* RAM below gPhysBase, see arm_vm_init.c */
++extern unsigned long            vince_low_phys, vince_low_size;
++
++#define isphysmem(a)            ((((vm_address_t)(a) - gPhysBase) < gPhysSize) || \
++	                         (((vm_address_t)(a) - vince_low_phys) < vince_low_size))
++#else
+ #define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize)
++#endif
+ #define physmap_enclosed(a)     isphysmem(a)
+ 
+ /*
