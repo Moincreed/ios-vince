@@ -16,7 +16,7 @@ diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
  
  static int
  vf_same(const char *path, const void *data, size_t len)
-@@ -398,5 +399,57 @@ vince_rootfix(void)
+@@ -398,5 +399,44 @@ vince_rootfix(void)
  			printf("VINCE ROOTFIX: web view prefs %d / %d, reduce transparency %d, motion %d, marker %d\n", e1, e2, e3, e4, e5);
  		}
  	}
@@ -30,26 +30,16 @@ diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
 +	 */
 +	{
 +		static const char flags[] =
-+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-+		"
-+			"<plist version=\"1.0\"><dict>
-+		"
-+			"<key>assert_on_disallowed_prototype_api_ussage</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"<key>automatically_sandbox_extensions</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"<key>enforce_xpc_cache_code_signing</key><dict><key>Enabled</key><false/></dict>
-+		"
-+			"<key>host_requires_entitlements</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"<key>prefer_inprocess_discovery</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"<key>provides_ns_extension_implememntation</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"<key>swiftui_subsystem_calls_main</key><dict><key>Enabled</key><true/></dict>
-+		"
-+			"</dict></plist>
-+		";
++			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			"<plist version=\"1.0\"><dict>\n"
++			"<key>assert_on_disallowed_prototype_api_ussage</key><dict><key>Enabled</key><true/></dict>\n"
++			"<key>automatically_sandbox_extensions</key><dict><key>Enabled</key><true/></dict>\n"
++			"<key>enforce_xpc_cache_code_signing</key><dict><key>Enabled</key><false/></dict>\n"
++			"<key>host_requires_entitlements</key><dict><key>Enabled</key><true/></dict>\n"
++			"<key>prefer_inprocess_discovery</key><dict><key>Enabled</key><true/></dict>\n"
++			"<key>provides_ns_extension_implememntation</key><dict><key>Enabled</key><true/></dict>\n"
++			"<key>swiftui_subsystem_calls_main</key><dict><key>Enabled</key><true/></dict>\n"
++			"</dict></plist>\n";
 +		static const char once[] = "/private/var/db/vince-lsdb-1";
 +#define VF_LSDB "/private/var/mobile/Containers/Data/InternalDaemon/86AE8D1D-14BF-4B47-A6F8-764C8E96EE88/Library/Caches/"
 +		static const char db1[] = VF_LSDB "com.apple.LaunchServices-4035-v2.csstore";
@@ -59,17 +49,14 @@ diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
 +		e1 = vf_write("/System/Library/FeatureFlags/Domain/ExtensionKit.plist", flags, sizeof(flags) - 1, 0644);
 +		e2 = vf_write("/private/preboot/Cryptexes/App/System/Library/FeatureFlags/Domain/ExtensionKit.plist", flags,
 +		    sizeof(flags) - 1, 0644);
-+		printf("VINCE ROOTFIX: extension cache signing off %d / %d
-+	", e1, e2);
++		printf("VINCE ROOTFIX: extension cache signing off %d / %d\n", e1, e2);
 +		if (vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
 +			vnode_put(vp);
 +		} else if (e1 == 0) {
 +			e1 = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(db1), UIO_SYSSPACE, 0);
 +			e2 = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(db2), UIO_SYSSPACE, 0);
-+			e3 = vf_write(once, "1
-+	", 2, 0644);
-+			printf("VINCE ROOTFIX: LaunchServices database deleted %d / %d, marker %d
-+	", e1, e2, e3);
++			e3 = vf_write(once, "1\n", 2, 0644);
++			printf("VINCE ROOTFIX: LaunchServices database deleted %d / %d, marker %d\n", e1, e2, e3);
 +		}
 +	}
  }
