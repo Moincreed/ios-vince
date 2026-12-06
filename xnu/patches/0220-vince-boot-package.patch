@@ -1,0 +1,103 @@
+xnu: 0220 vince: install files carried by the boot image
+
+The GPU driver (Mesa freedreno and later the Metal bundle) and its tests are too
+big to compile into the kernel. The root fix-up now reads an optional table and
+files 48 MiB into the boot partition and writes them to the root.
+
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -16,10 +16,12 @@
+ #include <sys/uio.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/kalloc.h>
++#include <libkern/crypto/sha2.h>
+ #include "vince_userland_data.h"
+ 
+ void vince_rootfix(void);
+ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++extern int vince_mmc_part_read(const char *name, uint64_t rel, uint32_t n, void *dst);
+ 
+ static int
+ vf_same(const char *path, const void *data, size_t len)
+@@ -291,6 +293,69 @@ vf_pref_bool(const char *path, const char *key, int value)
+ 	return err;
+ }
+ 
++/*
++ * Files too big to compile in (the GPU driver and its tests) come with the boot image: 48 MiB into the "boot" partition,
++ * behind the Pronto firmware, a 4-sector table and then the files, each checked against its SHA-256 before it is
++ * written. Returns the number of files in place; 0 when there is no table.
++ */
++#define VF_PKG_SECT     (48u * 2048u)
++#define VF_PKG_FILES    11u
++
++struct vf_pkg {
++	char magic[8];                  /* "VINCEPKG" */
++	uint32_t count, pad;
++	struct {
++		uint32_t sect, len, mode, pad;  /* sectors from the table, bytes */
++		uint8_t sha[SHA256_DIGEST_LENGTH];
++		char path[128];
++	} f[VF_PKG_FILES];
++};
++_Static_assert(sizeof(struct vf_pkg) <= 2048, "table size");
++
++static int
++vf_package(void)
++{
++	struct vf_pkg *t = kalloc_data(2048, Z_WAITOK | Z_ZERO);
++	int done = 0;
++
++	if (t == NULL) {
++		return 0;
++	}
++	if (vince_mmc_part_read("boot", VF_PKG_SECT, 4, t) != 0 || memcmp(t->magic, "VINCEPKG", 8) != 0) {
++		kfree_data(t, 2048);
++		return 0;
++	}
++	for (uint32_t i = 0; i < t->count && i < VF_PKG_FILES; i++) {
++		size_t size = ((size_t)t->f[i].len + 511) & ~(size_t)511;
++		uint8_t sha[SHA256_DIGEST_LENGTH];
++		uint8_t *buf;
++		SHA256_CTX c;
++		int err;
++
++		t->f[i].path[sizeof(t->f[i].path) - 1] = 0;
++		if (size == 0 || size > 16u * 1024 * 1024 || t->f[i].path[0] != '/') {
++			continue;
++		}
++		buf = kalloc_data(size, Z_WAITOK);
++		if (buf == NULL) {
++			continue;
++		}
++		err = vince_mmc_part_read("boot", VF_PKG_SECT + t->f[i].sect, (uint32_t)(size / 512), buf);
++		if (err == 0) {
++			SHA256_Init(&c);
++			SHA256_Update(&c, buf, t->f[i].len);
++			SHA256_Final(sha, &c);
++			err = memcmp(sha, t->f[i].sha, sizeof(sha)) ? EBADMSG :
++			    vf_write(t->f[i].path, buf, t->f[i].len, (int)(t->f[i].mode & 0777));
++		}
++		done += err == 0;
++		printf("VINCE ROOTFIX: package file %s, %u bytes: %d\n", t->f[i].path, t->f[i].len, err);
++		kfree_data(buf, size);
++	}
++	kfree_data(t, 2048);
++	return done;
++}
++
+ void
+ vince_rootfix(void)
+ {
+@@ -310,7 +375,9 @@ vince_rootfix(void)
+ 	/* wifip2pd cannot start without an AWDL interface and its respawning held up wifid's join handling */
+ 	printf("VINCE ROOTFIX: wifip2pd stand-in %d\n", vf_write("/usr/libexec/wifip2pd", vince_p2pd_bin, vince_p2pd_bin_len, 0755));
+ 	/* the GPU self test, run once per boot by the BlueTool stand-in (its result is the console line "VINCE GPUTEST") */
+-	printf("VINCE ROOTFIX: GPU self test %d\n", vf_write("/usr/libexec/vince-gputest", vince_gputest_bin, vince_gputest_bin_len, 0755));
++	/* a package in the boot image (normally with a newer self test) replaces the built-in one */
++	if (vf_package() == 0)
++		printf("VINCE ROOTFIX: GPU self test %d\n", vf_write("/usr/libexec/vince-gputest", vince_gputest_bin, vince_gputest_bin_len, 0755));
+ 	/*
+ 	 * duetexpertd (Siri and app suggestions) traps on every start and launchd restarts it on each of its ~60 launch
+ 	 * events (44 crashes in one boot): its job runs a stand-in that checks in its services and drops connections.

@@ -117,6 +117,11 @@ main(void)
 	double t;
 	int fd;
 
+	/* launchd gives its jobs no console: open it, so the result is in the boot log */
+	if (freopen("/dev/console", "w", stdout) == NULL) {
+		freopen("/private/var/tmp/vince-fdtest.log", "w", stdout);
+	}
+	freopen("/dev/console", "w", stderr);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	printf("VINCE FDTEST: start\n");
 	fd = drmOpenWithType("msm", NULL, 0);
