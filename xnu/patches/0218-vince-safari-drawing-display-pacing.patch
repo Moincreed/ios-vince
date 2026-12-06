@@ -1,0 +1,386 @@
+xnu: 0218 vince: Safari pages drawn without Metal; display pacing
+
+Safari: WebKit drew pages in its GPU process through CoreAnimation's Metal
+queue into IOSurfaces; there is no Metal device, so pages loaded but stayed
+blank. Set the WebKit defaults that draw in the web process into bitmaps.
+
+Display: the vsync notification now runs at sweetfb_hz on an absolute grid
+(it was 60 Hz with 1 in n frames shown, each copy delaying the next tick),
+and only rows that changed are written to the panel.
+
+Once: Reduce Transparency / Reduce Motion on. Bluetooth HCI log capped.
+
+diff --git a/bsd/dev/vince_bt.c b/bsd/dev/vince_bt.c
+--- a/bsd/dev/vince_bt.c
++++ b/bsd/dev/vince_bt.c
+@@ -38,7 +38,7 @@ extern int vince_bt_iokit_publish(void);
+ 
+ #define RXSZ            0x8000u         /* H4 byte ring towards bluetoothd, power of two */
+ #define MAXH4           (4 + 1024 + 64)
+-#define LOGMAX          100000
++#define LOGMAX          300
+ 
+ static lck_grp_t *vbt_grp;
+ static lck_mtx_t *vbt_lock;
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -122,6 +122,174 @@ vf_patch_string(const char *path, const uint8_t *prefix, size_t plen, const char
+ 	return err ? -err : n;
+ }
+ 
++/*
++ * Set a boolean key in the top-level dictionary of a binary property list. 'in' (len bytes) is copied to 'out' (at
++ * least 4 * len + 1024 bytes) with a new top dictionary appended (the old one is left unreferenced) and a new
++ * offset table. Returns the new length, or 0 if the file is not a form this understands.
++ */
++static uint64_t
++vf_be(const uint8_t *p, unsigned n)
++{
++	uint64_t v = 0;
++
++	while (n--) {
++		v = v << 8 | *p++;
++	}
++	return v;
++}
++
++static size_t
++vf_put(uint8_t *out, size_t at, uint64_t v, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		out[at + i] = (uint8_t)(v >> (8 * (n - 1 - i)));
++	}
++	return at + n;
++}
++
++/* object header with a count: returns its size, 0 if bad */
++static size_t
++vf_count(const uint8_t *in, size_t len, size_t at, uint64_t *count)
++{
++	unsigned isz;
++
++	if (at + 4 >= len) {
++		return 0;
++	}
++	if ((in[at] & 0x0f) != 0x0f) {
++		*count = in[at] & 0x0f;
++		return 1;
++	}
++	isz = 1u << (in[at + 1] & 0x0f);
++	if ((in[at + 1] & 0xf0) != 0x10 || isz > 4 || at + 2 + isz >= len) {
++		return 0;
++	}
++	*count = vf_be(in + at + 2, isz);
++	return 2 + isz;
++}
++
++static size_t
++vf_bplist_set_bool(const uint8_t *in, size_t len, uint8_t *out, const char *key, int value)
++{
++	const uint8_t *t;
++	unsigned osz, rsz;
++	uint64_t n, top, tab, cnt, klen;
++	size_t at, h, o, klen0 = strlen(key), newkey, newval, newdict;
++	uint64_t have = ~0ULL;
++
++	if (len < 48 || len > 1024 * 1024 || klen0 > 200 || memcmp(in, "bplist00", 8) != 0) {
++		return 0;
++	}
++	t = in + len - 32;
++	osz = t[6];
++	rsz = t[7];
++	n = vf_be(t + 8, 8);
++	top = vf_be(t + 16, 8);
++	tab = vf_be(t + 24, 8);
++	if (osz < 1 || osz > 4 || rsz < 1 || rsz > 2 || n == 0 || n > 60000 || top >= n || tab < 8 || tab >= len ||
++	    tab + n * osz + 32 != len || n + 2 > (1ULL << (8 * rsz))) {
++		return 0;
++	}
++	at = (size_t)vf_be(in + tab + top * osz, osz);
++	if (at >= tab || (in[at] & 0xf0) != 0xd0 || !(h = vf_count(in, (size_t)tab, at, &cnt)) || cnt > 60000 ||
++	    at + h + 2 * cnt * rsz > tab) {
++		return 0;
++	}
++	at += h;
++	for (uint64_t i = 0; i < cnt; i++) {
++		uint64_t k = vf_be(in + at + i * rsz, rsz);
++		size_t kat, kh;
++
++		if (k >= n) {
++			return 0;
++		}
++		kat = (size_t)vf_be(in + tab + k * osz, osz);
++		if (kat < tab && (in[kat] & 0xf0) == 0x50 && (kh = vf_count(in, (size_t)tab, kat, &klen)) && klen == klen0 &&
++		    kat + kh + klen <= tab && memcmp(in + kat + kh, key, klen0) == 0) {
++			have = i;
++		}
++	}
++	memcpy(out, in, (size_t)tab);
++	o = (size_t)tab;
++	newkey = o;
++	out[o++] = 0x5f;
++	out[o++] = 0x10;
++	out[o++] = (uint8_t)klen0;
++	memcpy(out + o, key, klen0);
++	o += klen0;
++	newval = o;
++	out[o++] = value ? 0x09 : 0x08;
++	newdict = o;
++	out[o++] = 0xdf;
++	out[o++] = 0x11;
++	o = vf_put(out, o, cnt + (have == ~0ULL), 2);
++	memcpy(out + o, in + at, (size_t)(cnt * rsz));
++	o += (size_t)(cnt * rsz);
++	if (have == ~0ULL) {
++		o = vf_put(out, o, n, rsz);
++	}
++	for (uint64_t i = 0; i < cnt; i++) {
++		o = vf_put(out, o, i == have ? n + 1 : vf_be(in + at + (cnt + i) * rsz, rsz), rsz);
++	}
++	if (have == ~0ULL) {
++		o = vf_put(out, o, n + 1, rsz);
++	}
++	tab = o;
++	for (uint64_t i = 0; i < n; i++) {
++		o = vf_put(out, o, i == top ? newdict : vf_be(in + (len - 32 - n * osz) + i * osz, osz), 4);
++	}
++	o = vf_put(out, o, newkey, 4);
++	o = vf_put(out, o, newval, 4);
++	memset(out + o, 0, 32);
++	out[o + 6] = 4;
++	out[o + 7] = (uint8_t)rsz;
++	(void)vf_put(out, o + 8, n + 2, 8);
++	(void)vf_put(out, o + 16, top, 8);
++	(void)vf_put(out, o + 24, tab, 8);
++	return o + 32;
++}
++
++/* vf_bplist_set_bool on a file: 0 done, else an errno */
++static int
++vf_pref_bool(const char *path, const char *key, int value)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	off_t sz = 0;
++	uint8_t *in, *out = NULL;
++	size_t osize, n;
++	int err, resid = 0;
++
++	err = vnode_lookup(path, 0, &vp, ctx);
++	if (err) {
++		return err;
++	}
++	if (vnode_size(vp, &sz, ctx) != 0 || sz < 48 || sz > 1024 * 1024) {
++		vnode_put(vp);
++		return EFBIG;
++	}
++	osize = 4 * (size_t)sz + 1024;
++	in = kalloc_data((size_t)sz, Z_WAITOK);
++	out = kalloc_data(osize, Z_WAITOK);
++	err = (in && out) ? vn_rdwr(UIO_READ, vp, (caddr_t)in, (int)sz, 0, UIO_SYSSPACE, IO_NODELOCKED,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) : ENOMEM;
++	vnode_put(vp);
++	if (err == 0 && resid != 0) {
++		err = EIO;
++	}
++	if (err == 0) {
++		n = vf_bplist_set_bool(in, (size_t)sz, out, key, value);
++		err = n ? vf_write(path, out, n, 0600) : EINVAL;
++	}
++	if (in) {
++		kfree_data(in, (size_t)sz);
++	}
++	if (out) {
++		kfree_data(out, osize);
++	}
++	return err;
++}
++
+ void
+ vince_rootfix(void)
+ {
+@@ -199,5 +367,36 @@ vince_rootfix(void)
+ 		    "/usr/libexec/vlskd");
+ 		printf("VINCE ROOTFIX: fairplayd / lskdd stand-ins %d / %d, launchd cache: %d replaced (+100 x lskdd)\n", e1, e2, e3);
+ 	}
++	/*
++	 * Safari: pages load but stay blank. WebKit draws them in its GPU process into IOSurfaces through CoreAnimation's Metal
++	 * drawing queue, and there is no Metal device here. Two WebKit defaults make it draw in the web process into plain
++	 * shared bitmaps with CoreGraphics instead: WebKit2GPUProcessForDOMRendering (read by
++	 * WebPageProxy::useGPUProcessForDOMRenderingEnabled) and the debug override of AcceleratedDrawingEnabled. They are
++	 * set as managed preferences of Safari and, once, in the mobile user's global domain for other web views.
++	 *
++	 * Also once: Reduce Transparency and Reduce Motion (Settings > Accessibility can turn them off again): blurs and zoom
++	 * animations are the most expensive things the CPU renderer draws.
++	 */
++	{
++		static const char safari[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>WebKit2GPUProcessForDOMRendering</key><false/><key>WebKitDebugAcceleratedDrawingEnabled</key><false/></dict></plist>";
++		static const char global[] = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
++		static const char ax[] = "/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist";
++		static const char once[] = "/private/var/db/vince-prefs-1";
++		vnode_t vp = NULLVP;
++		int e4, e5;
++
++		e1 = vf_write("/private/var/Managed Preferences/mobile/com.apple.mobilesafari.plist", safari, sizeof(safari) - 1, 0644);
++		printf("VINCE ROOTFIX: Safari software drawing %d\n", e1);
++		if (vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
++			vnode_put(vp);
++		} else {
++			e1 = vf_pref_bool(global, "WebKit2GPUProcessForDOMRendering", 0);
++			e2 = vf_pref_bool(global, "WebKitDebugAcceleratedDrawingEnabled", 0);
++			e3 = vf_pref_bool(ax, "EnhancedBackgroundContrastEnabled", 1);
++			e4 = vf_pref_bool(ax, "ReduceMotionEnabled", 1);
++			e5 = vf_write(once, "1\n", 2, 0644);
++			printf("VINCE ROOTFIX: web view prefs %d / %d, reduce transparency %d, motion %d, marker %d\n", e1, e2, e3, e4, e5);
++		}
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -131,6 +131,11 @@ public:
+ 	uint32_t      fShadowW, fShadowH, fOutW, fBarX;
+ 	uint16_t     *fXMap, *fYMap;
+ 	void flushPanel(void);
++	uint8_t      *fRowDirty;        /* one per shadow row: changed since the last flushPanel(); NULL: flush them all */
++	uint32_t      fPresents;
++	/* vsync: an absolute-time grid, so that the time a frame copy takes is not added to the period */
++	uint64_t      fVsyncPeriod, fVsyncNext;
++	void armVsync(void);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -280,7 +285,15 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000 * fFlushTicks, &fVsyncPeriod);
++	fVsyncNext = mach_absolute_time();
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	fRowDirty = (uint8_t *)IOMallocData(fShadowH);
++	if (fRowDirty != NULL) {
++		memset(fRowDirty, 1, fShadowH);
++	}
++#endif
++	armVsync();
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -295,12 +308,29 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * The vsync (client notification and frame copy) runs at sweetfb_hz. It used to be notified at 60 Hz with only every
++ * n-th one shown, so most of the frames backboardd drew on the CPU were thrown away, and each copy delayed the next
++ * tick: 20 Hz was really about 14.
++ */
++void
++AppleCLCD::armVsync(void)
++{
++	uint64_t now = mach_absolute_time();
++
++	fVsyncNext += fVsyncPeriod;
++	if (fVsyncNext <= now) {
++		fVsyncNext = now + fVsyncPeriod / 8;    /* late: go on soon, from here */
++	}
++	fVsync->wakeAtTime(fVsyncNext);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+-	uint64_t count = ++fb->fVsyncCount;
++	uint64_t count = (fb->fVsyncCount += fb->fFlushTicks);
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+@@ -333,10 +363,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			}
+ #endif
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->armVsync();
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = fb->fDirty;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -350,7 +380,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->armVsync();
+ }
+ 
+ void
+@@ -418,6 +448,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (fRowDirty != NULL) {
++		/* rows that did not change are not written to the (slow) panel memory; everything now and then */
++		memset(fRowDirty, (fPresents < 8 || (fPresents & 63) == 0) ? 1 : 0, fShadowH);
++		fPresents++;
++	}
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -486,9 +521,16 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
++				void *to = (void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++				const void *from = (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++
++				if (fRowDirty != NULL) {
++					if (memcmp(to, from, (size_t)w * 4) == 0) {
++						continue;
++					}
++					fRowDirty[dy + y] = 1;
++				}
++				memcpy(to, from, (size_t)w * 4);
+ 			}
+ 		}
+ 		s->release();
+@@ -496,6 +538,9 @@ AppleCLCD::present(const uint8_t *rec)
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	if (fPanelBpp == 3) {
+ 		flushPanel();
++		if (fRowDirty != NULL) {
++			memset(fRowDirty, 1, fShadowH);         /* the other callers flush everything */
++		}
+ 	}
+ #endif
+ }
+@@ -512,6 +557,9 @@ AppleCLCD::flushPanel(void)
+ 		/* nearest sample of the logical display per panel pixel; bars rewritten each time (240 bytes a row) */
+ 		uint32_t barBytes = fBarX * 3, endBytes = (fBarX + fOutW) * 3;
+ 		for (uint32_t y = 0; y < fHeight; y++) {
++			if (fRowDirty != NULL && !fRowDirty[fYMap[y]]) {
++				continue;
++			}
+ 			const uint32_t *s = (const uint32_t *)(fPixels + (uint64_t)fYMap[y] * fRowBytes);
+ 			volatile uint32_t *row = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+ 			for (uint32_t i = 0; i < barBytes / 4; i++) {
+@@ -533,6 +581,9 @@ AppleCLCD::flushPanel(void)
+ 		return;
+ 	}
+ 	for (uint32_t y = 0; y < fHeight; y++) {
++		if (fRowDirty != NULL && !fRowDirty[y]) {
++			continue;
++		}
+ 		const uint32_t *s = (const uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+ 		volatile uint32_t *d = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
+ 		uint32_t x = 0;
