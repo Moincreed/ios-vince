@@ -1,0 +1,230 @@
+xnu: 0223 vince: DNS for hotspots that give none, restore the Apple apps
+
+Windows' hotspot may answer DHCP without DNS servers; iOS then never uses the
+network. The removable Apple apps are unpacked once from an archive behind the
+root volume.
+
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -376,6 +376,128 @@ vf_package(void)
+ 	return done;
+ }
+ 
++/*
++ * Apple's removable apps (Weather, Calendar, Notes, ...), lost when installd could not install the staged copies: they
++ * are unpacked into /Applications once, from an archive in the part of userdata behind the 16 GiB root volume.
++ * A 512-byte header, a table of 256-byte entries (directories before what is in them), the files.
++ */
++#define VF_ARC_SECT     (17ull * 2097152ull)
++#define VF_ARC_CHUNK    (1024u * 1024u)
++
++struct vf_arc_head {
++	char magic[8];                  /* "VINCEAPP" */
++	uint32_t id, count;
++	uint8_t sha[SHA256_DIGEST_LENGTH];      /* of the table */
++};
++
++struct vf_arc_entry {
++	uint32_t sect, len, mode, dir;  /* sectors from the header */
++	char path[240];
++};
++_Static_assert(sizeof(struct vf_arc_entry) == 256, "entry size");
++
++static int
++vf_unpack_file(const struct vf_arc_entry *e, uint8_t *buf)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err, resid;
++
++	err = vnode_open(e->path, FWRITE | O_CREAT | O_TRUNC, (int)(e->mode & 0777), 0, &vp, ctx);
++	if (err) {
++		return err;
++	}
++	for (uint32_t done = 0; err == 0 && done < e->len;) {
++		uint32_t n = MIN(e->len - done, VF_ARC_CHUNK);
++
++		resid = 0;
++		err = vince_mmc_part_read("userdata", VF_ARC_SECT + e->sect + done / 512, (n + 511) / 512, buf);
++		if (err == 0) {
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)n, (off_t)done, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		}
++		if (err == 0 && resid != 0) {
++			err = EIO;
++		}
++		done += n;
++	}
++	(void)vnode_close(vp, FWRITE, ctx);
++	return err;
++}
++
++/* returns 1 when the archive was unpacked now */
++static int
++vf_apps(void)
++{
++	static const char marker[] = "/private/var/db/vince-apps";
++	struct vf_arc_head *h = kalloc_data(512, Z_WAITOK | Z_ZERO);
++	struct vf_arc_entry *t = NULL;
++	uint8_t *buf = NULL;
++	uint8_t sha[SHA256_DIGEST_LENGTH];
++	size_t tsize = 0;
++	uint32_t failed = 0;
++	int ok = 0, first = 0;
++	SHA256_CTX c;
++
++	if (h == NULL) {
++		return 0;
++	}
++	if (vince_mmc_part_read("userdata", VF_ARC_SECT, 1, h) != 0 || memcmp(h->magic, "VINCEAPP", 8) != 0 ||
++	    h->count == 0 || h->count > 20000 || vf_same(marker, &h->id, sizeof(h->id))) {
++		goto out;
++	}
++	tsize = ((size_t)h->count * sizeof(*t) + 511) & ~(size_t)511;
++	t = kalloc_data(tsize, Z_WAITOK);
++	buf = kalloc_data(VF_ARC_CHUNK, Z_WAITOK);
++	if (t == NULL || buf == NULL || vince_mmc_part_read("userdata", VF_ARC_SECT + 1, (uint32_t)(tsize / 512), t) != 0) {
++		goto out;
++	}
++	SHA256_Init(&c);
++	SHA256_Update(&c, t, (size_t)h->count * sizeof(*t));
++	SHA256_Final(sha, &c);
++	if (memcmp(sha, h->sha, sizeof(sha)) != 0) {
++		printf("VINCE ROOTFIX: app archive table damaged\n");
++		goto out;
++	}
++	printf("VINCE ROOTFIX: unpacking apps, %u entries\n", h->count);
++	for (uint32_t i = 0; i < h->count; i++) {
++		int err;
++
++		t[i].path[sizeof(t[i].path) - 1] = 0;
++		if (strncmp(t[i].path, "/Applications/", 14) != 0) {
++			continue;
++		}
++		if (t[i].dir) {
++			err = vince_vfs_mkdir(t[i].path, (int)(t[i].mode & 0777));
++			err = err == EEXIST ? 0 : err;
++		} else {
++			err = vf_unpack_file(&t[i], buf);
++		}
++		if (err) {
++			if (failed++ == 0) {
++				first = err;
++				printf("VINCE ROOTFIX: %s: error %d\n", t[i].path, err);
++			}
++			if (err == ENOSPC) {
++				break;
++			}
++		}
++	}
++	if (failed == 0) {
++		ok = vf_write(marker, &h->id, sizeof(h->id), 0644) == 0;
++	}
++	printf("VINCE ROOTFIX: apps unpacked, %u failed (first error %d), marker %d\n", failed, first, ok);
++out:
++	if (buf) {
++		kfree_data(buf, VF_ARC_CHUNK);
++	}
++	if (t) {
++		kfree_data(t, tsize);
++	}
++	kfree_data(h, 512);
++	return ok;
++}
++
+ void
+ vince_rootfix(void)
+ {
+@@ -516,9 +638,12 @@ vince_rootfix(void)
+ 		e2 = vf_write("/private/preboot/Cryptexes/App/System/Library/FeatureFlags/Domain/ExtensionKit.plist", flags,
+ 		    sizeof(flags) - 1, 0644);
+ 		printf("VINCE ROOTFIX: extension cache signing off %d / %d\n", e1, e2);
+-		if (vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
++		/* new apps in /Applications: the same once more */
++		int apps = vf_apps();
++
++		if (!apps && vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
+ 			vnode_put(vp);
+-		} else if (e1 == 0) {
++		} else if (e1 == 0 || apps) {
+ 			e1 = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(db1), UIO_SYSSPACE, 0);
+ 			e2 = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(db2), UIO_SYSSPACE, 0);
+ 			e3 = vf_write(once, "1\n", 2, 0644);
+diff --git a/bsd/dev/vince_wlan_if.c b/bsd/dev/vince_wlan_if.c
+--- a/bsd/dev/vince_wlan_if.c
++++ b/bsd/dev/vince_wlan_if.c
+@@ -968,6 +968,63 @@ vif_tx_drain(void)
+ 	}
+ }
+ 
++/*
++ * A DHCP answer without a DNS server (option 6): Windows' mobile hotspot sends those when its DNS proxy is not working.
++ * iOS then takes the network as having no internet (no DNS flag, so captive detection never runs and the interface stays
++ * ranked "never"). Put public DNS servers in, in the padding after the end option.
++ */
++static void
++vif_dhcp_dns(uint8_t *ip, uint32_t n)
++{
++	static const uint8_t opt[11] = { 6, 8, 8, 8, 8, 8, 1, 1, 1, 1, 255 };
++	uint32_t ihl, ulen, i, sum;
++	uint8_t *udp, *bp;
++
++	if (n < 20 || (ip[0] >> 4) != 4 || ip[9] != 17 || (ip[6] & 0x3f) || ip[7]) {
++		return;
++	}
++	ihl = (ip[0] & 15) * 4u;
++	if (ihl < 20 || n < ihl + 8 + 240) {
++		return;
++	}
++	udp = ip + ihl;
++	ulen = (uint32_t)(udp[4] << 8 | udp[5]);
++	if (udp[0] != 0 || udp[1] != 67 || udp[2] != 0 || udp[3] != 68 || ulen < 8 + 240 || ulen > n - ihl) {
++		return;
++	}
++	bp = udp + 8;
++	if (bp[0] != 2 || bp[236] != 0x63 || bp[237] != 0x82 || bp[238] != 0x53 || bp[239] != 0x63) {
++		return;
++	}
++	for (i = 240; i + 1 < ulen - 8 && bp[i] != 255; i += bp[i] ? 2u + bp[i + 1] : 1u) {
++		if (bp[i] == 6) {
++			return;
++		}
++	}
++	if (i + sizeof(opt) > ulen - 8 || bp[i] != 255) {
++		return;
++	}
++	bcopy(opt, bp + i, sizeof(opt));
++	udp[6] = udp[7] = 0;
++	sum = 17 + ulen;
++	for (i = 12; i < 20; i += 2) {
++		sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
++	}
++	for (i = 0; i < ulen; i += 2) {
++		sum += (uint32_t)(udp[i] << 8) | (i + 1 < ulen ? udp[i + 1] : 0u);
++	}
++	while (sum >> 16) {
++		sum = (sum & 0xffff) + (sum >> 16);
++	}
++	sum = ~sum & 0xffff;
++	if (sum == 0) {
++		sum = 0xffff;
++	}
++	udp[6] = (uint8_t)(sum >> 8);
++	udp[7] = (uint8_t)sum;
++	printf("VINCE WLAN: DHCP answer without DNS servers: added 8.8.8.8, 1.1.1.1\n");
++}
++
+ static void
+ vif_input(const uint8_t dst[6], const uint8_t src[6], uint16_t etype, const uint8_t *payload, uint32_t plen)
+ {
+@@ -992,6 +1049,9 @@ vif_input(const uint8_t dst[6], const uint8_t src[6], uint16_t etype, const uint
+ 	d[12] = (uint8_t)(etype >> 8);
+ 	d[13] = (uint8_t)etype;
+ 	bcopy(payload, d + 14, plen);
++	if (etype == 0x0800) {
++		vif_dhcp_dns(d + 14, plen);
++	}
+ 	mbuf_setlen(m, len);
+ 	mbuf_pkthdr_setlen(m, len);
+ 	mbuf_pkthdr_setrcvif(m, vif_ifp);
