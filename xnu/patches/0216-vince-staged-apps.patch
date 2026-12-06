@@ -1,0 +1,46 @@
+xnu: 0216 vince: install the staged Apple apps once
+
+Weather, Calendar, Notes, Calculator and the other apps of
+/private/var/staged_system_apps were never installed: only their
+placeholders are registered, so the icons and widgets wait. The first
+boot's migration already recorded build 20H392, so DataMigrator logs
+"Migration not necessary" and installd skips its system app migrator.
+The root fix-up now marks the recorded build as 20H391 in installd's
+LastBuildInfo.plist / MigrationInfo.plist and in com.apple.migration.plist
+once (marker /private/var/tmp/vince-staged-apps-1), so the next boot runs
+the upgrade path that installs the staged apps.
+
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -155,5 +155,30 @@ vince_rootfix(void)
+ 		    "/usr/libexec/vince-duetx");
+ 		printf("VINCE ROOTFIX: duetexpertd stand-in %d, launchd cache: %d replaced\n", e1, e3);
+ 	}
++	/*
++	 * The Apple apps shipped in /private/var/staged_system_apps (Weather, Calendar, Notes, Calculator, ...) were never
++	 * installed: the first boot's migration recorded build 20H392 as done while they stayed staged, so their home
++	 * screen icons and widgets wait forever. Once, mark the last build recorded by DataMigrator and installd as
++	 * 20H391 (same-length string objects in their binary plists): both then see a build upgrade and installd runs
++	 * its system app migrator again, which installs the staged apps. They write the real build back afterwards.
++	 */
++	{
++		static const uint8_t prefix6[] = { 0x56 };
++		static const char once[] = "/private/var/tmp/vince-staged-apps-1";
++		vnode_t vp = NULLVP;
++
++		if (vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
++			vnode_put(vp);
++		} else {
++			e1 = vf_patch_string("/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist", prefix6,
++			    sizeof(prefix6), "20H392", "20H391");
++			e2 = vf_patch_string("/private/var/installd/Library/MobileInstallation/MigrationInfo.plist", prefix6,
++			    sizeof(prefix6), "20H392", "20H391");
++			e1 += 100 * vf_patch_string("/private/var/mobile/Library/Preferences/com.apple.migration.plist", prefix6,
++			    sizeof(prefix6), "20H392", "20H391");
++			e3 = vf_write(once, "1\n", 2, 0644);
++			printf("VINCE ROOTFIX: staged apps: build info replaced %d (+100 x migration) / %d, marker %d\n", e1, e2, e3);
++		}
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VINCE */
