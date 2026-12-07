@@ -104,7 +104,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
 +		size = ref->clientSize;
 +	}
 +	IOLockUnlock(fLock);
-+	if (address != 0 && current_task() == fTask) {
++	if (address != 0) {
 +		uintptr_t k = s->kernelAddress();
 +		if (k != 0) {
 +			(void)copyin(address, (void *)k, size);

@@ -113,7 +113,7 @@ jobs:
           bash build.sh > ../build.log 2>&1
           rc=$?
           tail -40 ../build.log | cut -c1-300
-          [ $rc -ne 0 ] && grep -nE '(: (fatal )?error: |ld: |Undefined symbols|duplicate symbol|make.*[*][*][*])|Skipping optional patch .*/02[2-9]' ../build.log | cut -c1-400 | head -9 | sed 's/^/::error::/'
+          [ $rc -ne 0 ] && grep -nE '(: (fatal )?error: |ld: |Undefined symbols|duplicate symbol|make.*[*][*][*])|Skipping optional patch .*/02[2-9]' ../build.log | grep -vE "Skipping optional patch .*/0[01][0-9][0-9]-" | cut -c1-400 | head -9 | sed 's/^/::error::/'
           exit $rc
 
       - name: Package build tree
