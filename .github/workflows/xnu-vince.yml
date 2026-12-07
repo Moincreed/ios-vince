@@ -108,7 +108,13 @@ jobs:
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set +e
+          bash build.sh > ../build.log 2>&1
+          rc=$?
+          tail -40 ../build.log | cut -c1-300
+          grep -nE '(error|Error [0-9]|fatal error|Undefined symbols|FAILED|Hunk)' ../build.log | grep -vE 'Wno-error|Werror|error\.(c|h|o|d)' | cut -c1-400 | head -10 | while read -r l; do [ $rc -ne 0 ] && echo "::error::$l"; done
+          exit $rc
 
       - name: Package build tree
         if: always()
