@@ -18,6 +18,9 @@ sed -i '' 's/"RedwoodGPU"/"VinceGPU"/; s/^#define NGL_ABI_AUTO_FIRST .*/#define 
 sed -i '' 's/"FD730"/"FD506"/' $N/negronigl.c
 grep -q '"VinceGPU"' $N/drm/ngl_abi.h
 grep -q '"FD506"' $N/negronigl.c
-sh -x scripts/gpu/build.sh
-cp out/gpu/negronigl.dylib out/gpu/ngl_test out/gpu/NegroniGL.bundle/NegroniGL out/gpu/NegroniGL.bundle/Info.plist out/gpu/SHA256SUMS "$W/out/"
+sh scripts/gpu/mesa-fetch.sh
+python3 "$GITHUB_WORKSPACE/metal/gl_edit.py"
+sh scripts/gpu/build.sh
+for f in negronigl.dylib ngl_test; do xcrun strip -x out/gpu/$f; codesign -s - -f out/gpu/$f; done
+cp out/gpu/negronigl.dylib out/gpu/ngl_test out/gpu/NegroniGL.bundle/NegroniGL out/gpu/NegroniGL.bundle/Info.plist "$W/out/"
 cp out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_resource.c "$W/out/" || true
