@@ -1,0 +1,361 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -76,6 +76,12 @@ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++/* memory in one physical piece, for the GPU (VinceGPU.cpp) */
++IOMemoryDescriptor *vince_pool_alloc(uint32_t pool, uint64_t size, uintptr_t *address);
++uintptr_t vince_pool_address(IOMemoryDescriptor *memory);
++#endif
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+@@ -97,6 +103,12 @@ SweetSurface::kernelAddress()
+ 	if (buffer != NULL) {
+ 		return (uintptr_t)buffer->getBytesNoCopy();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	uintptr_t pooled = memory != NULL ? vince_pool_address(memory) : 0;
++	if (pooled != 0) {
++		return pooled;
++	}
++#endif
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+ 		kernelMap = memory->map(kIOMapWriteCombineCache);
+@@ -725,6 +737,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	ret = sweet_surface_layout(s, props);
+ 	if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
++		IOMemoryDescriptor *pooled = NULL;
++		uintptr_t pixels = 0;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+@@ -736,20 +750,27 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				vincegl = PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) && arg != 0;
+ 			}
+ 			if (vincegl && s->planeCount == 0 && s->allocSize <= (16u << 20)) {
+-				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-				    s->allocSize, 0x00000000fffff000ull);
++				pooled = vince_pool_alloc(0, s->allocSize, &pixels);
++				if (pooled == NULL && s->allocSize <= (256u << 10)) {
++					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++					    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++					    s->allocSize, 0x00000000fffff000ull);
++				}
+ 			}
+-			if (mem == NULL)
++			if (pooled == NULL && mem == NULL)
+ #endif
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++		} else {
++			pixels = (uintptr_t)mem->getBytesNoCopy();
++		}
++		if (pixels == 0) {
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+-			bzero(mem->getBytesNoCopy(), s->allocSize);
++			bzero((void *)pixels, s->allocSize);
+ 			/*
+ 			 * IOSurfaceAddress: a surface over the creator's own memory (CoreAnimation's
+ 			 * pictures). A copy here, as that memory is not in one physical piece: taken now
+@@ -765,7 +786,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				}
+ 				clientSize = clientSize < s->allocSize ? clientSize : s->allocSize;
+ 				clientAddress = (user_addr_t)an->unsigned64BitValue();
+-				int err = copyin(clientAddress, mem->getBytesNoCopy(), clientSize);
++				int err = copyin(clientAddress, (void *)pixels, clientSize);
+ 				static uint32_t logged;
+ 				if (logged < 8) {
+ 					logged++;
+@@ -773,7 +794,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 					    (uint64_t)clientAddress, clientSize, err);
+ 				}
+ 			}
+-			s->memory = mem;
++			s->memory = pooled != NULL ? pooled : mem;
+ 			s->mapCache = kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -17,6 +17,7 @@
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ #include "SweetSurface.h"
+ 
+ extern "C" {
+@@ -115,6 +116,7 @@ struct vince_gpu_surface {
+ 
+ #define GPU_SUBMIT_BO_WRITE 0x2
+ #define GPU_SUBMIT_BOS_MAX 4096
++#define GPU_SUBMIT_CMDS_MAX 128
+ 
+ #define GPU_BUFFERS 1024
+ #define GPU_BUFFER_MAX (256ull << 20)
+@@ -126,11 +128,165 @@ struct gpu_buffer {
+ 	uint64_t size;
+ 	uint32_t flags;
+ 	SweetSurface *surface;  /* imported: the CPU's mappings of it are cached */
++	uint32_t seed;          /* of the surface, when the CPU's cache lines of it were last written back */
++	bool clean;             /* they were */
+ 	bool dirty;             /* the GPU writes or wrote it since the CPU's cache lines were last dropped */
+ };
+ 
+ static IOLock *gGPULock = NULL;
+ 
++/* ---------------- memory in one physical piece ---------------- */
++
++/*
++ * A buffer for the GPU is physically contiguous. After a minute of running, the kernel finds no 6 MB in one piece (and
++ * each try scans all of the memory), so two areas are taken at boot and divided here: 0 cached, for IOSurfaces, and 1
++ * write-combined, for the GPU's own buffers.
++ */
++struct vince_pool {
++	IOBufferMemoryDescriptor *memory;
++	uintptr_t base;
++	uint32_t pages;
++	uint8_t *used;
++};
++
++static struct vince_pool gPools[2];
++static IOLock *gPoolLock;
++
++class VincePoolMemory : public IOGeneralMemoryDescriptor
++{
++	OSDeclareDefaultStructors(VincePoolMemory);
++
++public:
++	uintptr_t address;
++	uint32_t pool, first, count;
++
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(VincePoolMemory, IOGeneralMemoryDescriptor);
++
++void
++VincePoolMemory::free(void)
++{
++	uint32_t p = pool, f = first, n = count;
++
++	IOGeneralMemoryDescriptor::free();
++	if (n != 0) {
++		IOLockLock(gPoolLock);
++		bzero(gPools[p].used + f, n);
++		IOLockUnlock(gPoolLock);
++	}
++}
++
++static void
++vince_pool_start(void)
++{
++	static const uint32_t megabytes[2] = { 192, 128 };
++	uint32_t arg = 0;
++
++	if (!PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) || arg == 0) {
++		return;
++	}
++	gPoolLock = IOLockAlloc();
++	for (uint32_t p = 0; p < 2 && gPoolLock != NULL; p++) {
++		for (uint32_t mb = megabytes[p]; mb >= 32 && gPools[p].memory == NULL; mb -= 32) {
++			struct vince_pool *pool = &gPools[p];
++			IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous |
++			    (p != 0 ? kIOMapWriteCombineCache : 0), (mach_vm_size_t)mb << 20, 0x00000000fffff000ull);
++
++			if (m == NULL) {
++				continue;
++			}
++			pool->pages = (uint32_t)(((uint64_t)mb << 20) / PAGE_SIZE);
++			pool->used = (uint8_t *)IOMallocZeroData(pool->pages);
++			pool->base = (uintptr_t)m->getBytesNoCopy();
++			if (pool->used == NULL || kvtophys(pool->base + ((uint64_t)mb << 20) - PAGE_SIZE) !=
++			    kvtophys(pool->base) + ((uint64_t)mb << 20) - PAGE_SIZE) {
++				printf("VinceGPU: area %u is not in one piece\n", p);
++				m->release();
++				break;
++			}
++			pool->memory = m;
++			printf("VinceGPU: area %u, %u MB at 0x%llx\n", p, mb, (uint64_t)kvtophys(pool->base));
++		}
++	}
++}
++
++/* size bytes of an area, at *address for the kernel, or NULL. Large pieces come from the end. */
++IOMemoryDescriptor *
++vince_pool_alloc(uint32_t p, uint64_t size, uintptr_t *address)
++{
++	struct vince_pool *pool = &gPools[p];
++	uint32_t n = (uint32_t)(round_page_64(size) / PAGE_SIZE), run = 0, first = 0;
++	bool found = false;
++
++	if (pool->memory == NULL || n == 0 || n > pool->pages) {
++		return NULL;
++	}
++	IOLockLock(gPoolLock);
++	if (n < 64) {
++		for (uint32_t i = 0; i < pool->pages && !found; i++) {
++			run = pool->used[i] ? 0 : run + 1;
++			if (run == n) {
++				first = i + 1 - n;
++				found = true;
++			}
++		}
++	} else {
++		for (uint32_t i = pool->pages; i > 0 && !found; i--) {
++			run = pool->used[i - 1] ? 0 : run + 1;
++			if (run == n) {
++				first = i - 1;
++				found = true;
++			}
++		}
++	}
++	if (found) {
++		memset(pool->used + first, 1, n);
++	}
++	IOLockUnlock(gPoolLock);
++	if (!found) {
++		static uint32_t told;
++
++		if (told < 8) {
++			told++;
++			printf("VinceGPU: area %u has no %llu KB left\n", p, (uint64_t)size >> 10);
++		}
++		return NULL;
++	}
++
++	IOAddressRange range = { pool->base + (uint64_t)first * PAGE_SIZE, (uint64_t)n * PAGE_SIZE };
++	VincePoolMemory *m = OSTypeAlloc(VincePoolMemory);
++
++	if (m != NULL && !m->initWithOptions(&range, 1, 0, kernel_task,
++	    kIOMemoryTypeVirtual64 | kIODirectionInOut | kIOMemoryMapperNone, kIOMapperSystem)) {
++		m->release();
++		m = NULL;
++	}
++	if (m == NULL) {
++		IOLockLock(gPoolLock);
++		bzero(pool->used + first, n);
++		IOLockUnlock(gPoolLock);
++		return NULL;
++	}
++	m->address = (uintptr_t)range.address;
++	m->pool = p;
++	m->first = first;
++	m->count = n;
++	*address = m->address;
++	return m;
++}
++
++/* The kernel's address of a piece of an area, or 0 for other memory. */
++uintptr_t
++vince_pool_address(IOMemoryDescriptor *memory)
++{
++	VincePoolMemory *m = OSDynamicCast(VincePoolMemory, memory);
++
++	return m != NULL ? m->address : 0;
++}
++
+ static int64_t
+ millisecondsUntil(const struct msm_timespec *when)
+ {
+@@ -253,6 +409,7 @@ VinceGPUStart(void)
+ 
+ 	if (gGPULock == NULL) {
+ 		gGPULock = IOLockAlloc();
++		vince_pool_start();
+ 	}
+ 	gpu = OSTypeAlloc(VinceGPU);
+ 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
+@@ -374,7 +531,8 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ {
+ 	uint64_t size = round_page_64(request->size);
+ 	struct gpu_buffer *b = NULL;
+-	IOBufferMemoryDescriptor *memory;
++	IOMemoryDescriptor *memory;
++	uintptr_t kernel = 0;
+ 
+ 	if (size == 0 || size > GPU_BUFFER_MAX || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+@@ -402,11 +560,17 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	 * inTaskWithOptions() can be scattered and the GPU would write over whatever follows its first page).
+ 	 * Below 4 GB, as MSM_PARAM_VA_SIZE says.
+ 	 */
+-	memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+-	    kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous,
+-	    (mach_vm_size_t)size,
+-	    0x00000000fffff000ull);
++	memory = vince_pool_alloc(1, size, &kernel);
++	if (memory == NULL && (gPools[1].memory == NULL || size <= (256u << 10))) {
++		IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous,
++		    (mach_vm_size_t)size,
++		    0x00000000fffff000ull);
++
++		memory = m;
++		kernel = m != NULL ? (uintptr_t)m->getBytesNoCopy() : 0;
++	}
+ 
+ 	if (memory == NULL) {
+ 		IOLockLock(gGPULock);
+@@ -418,11 +582,8 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	IOLockLock(gGPULock);
+ 	bzero(b, sizeof(*b));
+ 	b->memory = memory;
+-	b->kernel = (uint8_t *)memory->getBytesNoCopy();
+-	b->address = memory->getPhysicalAddress();
+-	if (b->address == 0) {
+-		b->address = kvtophys((vm_offset_t)b->kernel);
+-	}
++	b->kernel = (uint8_t *)kernel;
++	b->address = kvtophys((vm_offset_t)b->kernel);
+ 	b->size = size;
+ 	b->flags = request->flags;
+ 	/*
+@@ -545,12 +706,12 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ {
+ 	struct msm_gem_submit_bo *bos = NULL;
+ 	struct msm_gem_submit_cmd *cmds = NULL;
+-	uint64_t addresses[16];
+-	uint32_t words[16];
++	uint64_t addresses[GPU_SUBMIT_CMDS_MAX];
++	uint32_t words[GPU_SUBMIT_CMDS_MAX];
+ 	uint32_t count = 0;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+-	if (request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS_MAX || request->nr_cmds == 0 || request->nr_cmds > 16) {
++	if (request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS_MAX || request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 
+@@ -582,7 +743,14 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 	for (uint32_t i = 0; i < request->nr_bos; i++) {
+ 		struct gpu_buffer *b = buffer(bos[i].handle);
+ 		if (b != NULL && b->surface != NULL) {
+-			gpuFlush(b->kernel, b->size);
++			/* The CPU writes into a surface between a lock and an unlock, and that changes the seed. */
++			uint32_t seed = *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
++
++			if (!b->clean || b->seed != seed) {
++				gpuFlush(b->kernel, b->size);
++				b->clean = true;
++				b->seed = seed;
++			}
+ 			if (bos[i].flags & GPU_SUBMIT_BO_WRITE) {
+ 				b->dirty = true;
+ 			}

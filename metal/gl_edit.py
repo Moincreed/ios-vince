@@ -73,3 +73,12 @@ sub(N + 'eagl.c', '''	return ngl_bind_surface(s, NGL_TGT((GLenum)target), (GLenu
 }
 
 /* the public''')
+# A picture without a pixel format (CoreAnimation's own, 4 bytes a pixel) that the GPU cannot read in place is copied too.
+sub(N + 'surface.c', 'return strncmp(why, "attach", 6) != 0 && plane_copy(',
+    'return (strncmp(why, "attach", 6) != 0 || IOSurfaceGetPixelFormat(s) == 0) && plane_copy(', 2)
+sub(N + 'surface.c', '''	if (format == 0) {              /* CA did not say''', '''	bool argb = format == 0 && planes == 0 && bpe == 4 && IOSurfaceGetPixelFormat(s) == 0;
+	if (argb) {
+		format = GL_RGBA;
+		type = GL_UNSIGNED_BYTE;
+	} else if (format == 0) {       /* CA did not say''')
+sub(N + 'surface.c', 'ngl_copy_forget(st, tex); ngl_set_swizzle(st, target, false); }', 'ngl_copy_forget(st, tex); ngl_set_swizzle(st, target, argb); }')
