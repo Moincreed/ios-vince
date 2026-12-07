@@ -1,0 +1,44 @@
+diff --git a/bsd/dev/vince_audio.c b/bsd/dev/vince_audio.c
+--- a/bsd/dev/vince_audio.c
++++ b/bsd/dev/vince_audio.c
+@@ -605,16 +605,23 @@ apr_recv(unsigned ms, struct apr_hdr *h)
+ 		adsp_state("sent it");
+ 	}
+ 	if (n > 0 && seen < 60) {
+-		uint32_t w[8] = { 0 };
++		uint32_t w[10] = { 0 };
+ 		seen++;
+ 		memcpy(w, apr_rx, MIN((uint32_t)n, sizeof(w)));
+-		printf("VINCE AUDIO: <- %d: %08x %08x %08x %08x %08x %08x %08x %08x\n", n, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++		printf("VINCE AUDIO: <- %d: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", n, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
++		    w[8], w[9]);
+ 	}
+ 	if (n < (int)sizeof(*h)) {
+ 		return 0;
+ 	}
+ 	memset(h, 0, sizeof(*h));
+ 	memcpy(h, apr_rx, sizeof(*h));
++	/* the ADSP's headers are longer than ours (32 bytes): the data goes right behind the 20 bytes that we know */
++	uint32_t hl = (h->field >> 4 & 0xfu) * 4u;
++	if (hl > sizeof(*h) && hl <= (uint32_t)n && (uint32_t)n <= sizeof(apr_rx)) {
++		memmove(apr_rx + sizeof(*h), apr_rx + hl, (uint32_t)n - hl);
++		n -= (int)(hl - sizeof(*h));
++	}
+ 	if (h->op == 0x00010d99u) {             /* a period has been played */
+ 		if (outstanding) {
+ 			outstanding--;
+diff --git a/bsd/dev/vince_speed.c b/bsd/dev/vince_speed.c
+--- a/bsd/dev/vince_speed.c
++++ b/bsd/dev/vince_speed.c
+@@ -158,6 +158,11 @@ speed_thread(void *arg, wait_result_t w)
+ 	(void)PE_parse_boot_argn("vinceddr", &ddr, sizeof(ddr));
+ 	memory_speed("before");
+ 	if (ddr && vince_smd_map()) {
++		/* let the RPM change clocks at all, with the buses at their usual rates first */
++		(void)vince_rpm_request(0x316b6c63u, 0, 0x007a484bu, 100000, "PCNOC clock");
++		(void)vince_rpm_request(0x316b6c63u, 1, 0x007a484bu, 200000, "SNOC clock");
++		(void)vince_rpm_request(0x316b6c63u, 2, 0x007a484bu, 320000, "SYSMMNOC clock");
++		(void)vince_rpm_request(0x306b6c63u, 2, 0x62616e45u, 1, "clock scaling");
+ 		(void)vince_rpm_request(0x326b6c63u, 0, 0x007a484bu, ddr, "memory clock");
+ 		vince_smd_sleep(20);
+ 		memory_speed("after the vote");
