@@ -11,6 +11,7 @@ get "$W/p10" https://github.com/akshaynexus/iOSPlus10 "$P10_REV"
 get "$W/p10/external/hackios-xnu-userland" https://github.com/oosexgang/hackios-xnu-userland.git "$HACKIOS_REV"
 cd "$W/p10"
 export DOCKER_CONFIG=$W/docker
+mkdir -p "$W/docker" && echo "{}" > "$W/docker/config.json"
 brew list bison >/dev/null 2>&1 || brew install -q bison
 N=userland/negronigl
 sed -i '' 's/"RedwoodGPU"/"VinceGPU"/; s/^#define NGL_ABI_AUTO_FIRST .*/#define NGL_ABI_AUTO_FIRST NGL_ABI_MSM_STRUCT/' $N/drm/ngl_abi.h
