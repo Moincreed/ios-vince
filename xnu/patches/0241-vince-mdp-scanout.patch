@@ -1,0 +1,462 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -136,6 +136,18 @@ public:
+ 	/* vsync: an absolute-time grid, so that the time a frame copy takes is not added to the period */
+ 	uint64_t      fVsyncPeriod, fVsyncNext;
+ 	void armVsync(void);
++	/* VINCE: the display controller (MDP5) reads and scales the picture itself */
++	uintptr_t     fMdp;             /* its registers, 0: not used */
++	bool          fMdpOn;
++	uint32_t      fMdpLayer;        /* LK's layer mixer setting */
++	uint32_t      fMdpLines;        /* of the panel's timing, 0: unknown */
++	uint64_t      fFrame60;
++	SweetSurface *fShown[3];        /* kept while the hardware may read them */
++	uint8_t      *fShot;
++	uint32_t      fStatSwaps, fStatFlips, fStatSubmits;
++	uint64_t      fStatTime, fStatWaited;
++	void mdpStart(void);
++	bool mdpFlip(const uint8_t *rec);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -184,6 +196,29 @@ vince_fb_pixels(uint32_t *w, uint32_t *h, uint32_t *stride)
+ 	*w = gVinceFB->fShadowW;
+ 	*h = gVinceFB->fShadowH;
+ 	*stride = gVinceFB->fRowBytes;
++	IOLockLock(gVinceFB->fLock);
++	SweetSurface *s = gVinceFB->fMdpOn ? gVinceFB->fShown[0] : NULL;
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockUnlock(gVinceFB->fLock);
++	if (s != NULL && s != gVinceFB->fSurface) {
++		if (gVinceFB->fShot == NULL) {
++			gVinceFB->fShot = (uint8_t *)IOMallocZeroData(round_page((uint64_t)*stride * *h));
++		}
++		if (gVinceFB->fShot != NULL) {
++			const uint8_t *from = (const uint8_t *)s->kernelAddress();
++
++			vince_surface_flush(s);
++			for (uint32_t y = 0; y < *h; y++) {
++				memcpy(gVinceFB->fShot + (uint64_t)y * *stride, from + (uint64_t)y * s->bytesPerRow,
++				    (size_t)*w * 4);
++			}
++			s->release();
++			return gVinceFB->fShot;
++		}
++	}
++	OSSafeReleaseNULL(s);
+ 	return (const void *)gVinceFB->fPixels;
+ }
+ #endif
+@@ -289,6 +324,11 @@ AppleCLCD::start(IOService *provider)
+ #endif
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (fPanelBpp == 3 && fSurface != NULL) {
++		fRowBytes = fSurface->bytesPerRow;
++	}
++#endif
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -314,6 +354,7 @@ AppleCLCD::start(IOService *provider)
+ #endif
+ 	armVsync();
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
++	mdpStart();
+ 	gVinceFB = this;
+ #endif
+ 
+@@ -350,6 +391,20 @@ AppleCLCD::armVsync(void)
+ {
+ 	uint64_t now = mach_absolute_time();
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (fMdpOn && fMdpLines != 0) {
++		/* just after the panel starts its next frame, so that a frame is drawn into a buffer no longer shown */
++		uint32_t line = *(volatile uint32_t *)(fMdp + 0x6a8b0) & 0xffff;
++		uint64_t left = fFrame60 - fFrame60 * (line < fMdpLines ? line : fMdpLines) / fMdpLines;
++
++		if (left < fFrame60 / 4) {
++			left += fFrame60;
++		}
++		fVsyncNext = now + left + fFrame60 / 64 + (uint64_t)(fFlushTicks - 1) * fFrame60;
++		fVsync->wakeAtTime(fVsyncNext);
++		return;
++	}
++#endif
+ 	fVsyncNext += fVsyncPeriod;
+ 	if (fVsyncNext <= now) {
+ 		fVsyncNext = now + fVsyncPeriod / 8;    /* late: go on soon, from here */
+@@ -369,6 +424,26 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		0, 0,
+ 	};
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	{
++		uint64_t ns = 0, waited = vince_gpu_waited;
++
++		absolutetime_to_nanoseconds(now - fb->fStatTime, &ns);
++		if (ns >= 5000000000ull) {
++			if (fb->fStatSwaps > 10) {
++				uint64_t wns = 0;
++				absolutetime_to_nanoseconds(waited - fb->fStatWaited, &wns);
++				IOLog("SWEET FB: %u frames (%u by the hardware) in %llu ms, GPU: %u jobs, waited %llu ms\n",
++				    fb->fStatSwaps, fb->fStatFlips, ns / 1000000, vince_gpu_submits - fb->fStatSubmits,
++				    wns / 1000000);
++			}
++			fb->fStatTime = now;
++			fb->fStatSwaps = fb->fStatFlips = 0;
++			fb->fStatSubmits = vince_gpu_submits;
++			fb->fStatWaited = waited;
++		}
++	}
++#endif
+ 	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+@@ -457,6 +532,13 @@ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	fStatSwaps++;
++	if (mdpFlip(rec)) {
++		fStatFlips++;
++		fDirty = false;
++	} else
++#endif
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -464,6 +546,192 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++
++#define MDP_PA          0x01a01000u
++#define MDP_SIZE        0x90000u
++#define MDP_CTL0        0x1000u
++#define MDP_VIG0        0x4000u         /* the only pipe that scales */
++#define MDP_LM0         0x44000u
++#define MDP_INTF1       0x6a800u
++#define MDP_R(o)        (*(volatile uint32_t *)(fMdp + (o)))
++
++/*
++ * LK left the display controller showing its 24-bpp buffer through one pipe, in video mode. Here the picture iOS drew
++ * is shown from where it is, through the pipe VIG0, which scales it to the panel: no copy by the CPU. Registers as the
++ * mainline drm/msm mdp5 driver. boot-arg vincemdp=0: not.
++ */
++void
++AppleCLCD::mdpStart(void)
++{
++	uint32_t arg = 1;
++
++	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000, &fFrame60);
++	PE_parse_boot_argn("vincemdp", &arg, sizeof(arg));
++	if (arg == 0 || !fScaled || fPanelBpp != 3) {
++		return;
++	}
++	fMdp = ml_io_map(MDP_PA, MDP_SIZE);
++	if (fMdp == 0) {
++		return;
++	}
++	fMdpLayer = MDP_R(MDP_CTL0);
++	IOLog("VINCE MDP: version 0x%x, CTL0 layer 0x%x/0x%x ext 0x%x op 0x%x, mixer 0x%x\n", MDP_R(0), fMdpLayer,
++	    MDP_R(MDP_CTL0 + 4), MDP_R(MDP_CTL0 + 0x40), MDP_R(MDP_CTL0 + 0x14), MDP_R(MDP_LM0 + 4));
++	static const uint32_t pipes[4] = { 0x4000, 0x14000, 0x16000, 0x24000 };
++	for (uint32_t i = 0; i < 4; i++) {
++		uint32_t p = pipes[i];
++		IOLog("VINCE MDP: pipe 0x%x: src 0x%x out 0x%x addr 0x%x stride 0x%x format 0x%x/0x%x op 0x%x fetch 0x%x\n", p,
++		    MDP_R(p), MDP_R(p + 0xc), MDP_R(p + 0x14), MDP_R(p + 0x24), MDP_R(p + 0x30), MDP_R(p + 0x34),
++		    MDP_R(p + 0x38), MDP_R(p + 0x48));
++	}
++	uint32_t hctl = MDP_R(MDP_INTF1 + 8), total = MDP_R(MDP_INTF1 + 0xc);
++	if (MDP_R(MDP_INTF1) & 1) {
++		MDP_R(MDP_INTF1 + 0xa8) = 3;
++		if ((hctl >> 16) != 0) {
++			fMdpLines = total / (hctl >> 16);
++		}
++	}
++	uint32_t l0 = MDP_R(MDP_INTF1 + 0xb0), f0 = MDP_R(MDP_INTF1 + 0xac);
++	IODelay(3000);
++	uint32_t l1 = MDP_R(MDP_INTF1 + 0xb0);
++	IOLog("VINCE MDP: timing 0x%x 0x%x 0x%x: %u lines, line %u then %u, frame %u\n", MDP_R(MDP_INTF1), hctl, total,
++	    fMdpLines, l0, l1, f0);
++	if (l0 == l1 || fMdpLines < fHeight || fMdpLines > 4096) {
++		fMdpLines = 0;
++	}
++	if (MDP_R(MDP_LM0 + 4) != ((fHeight << 16) | fWidth) || (MDP_R(MDP_CTL0 + 0x14) & (1u << 17)) || fMdpLayer == 0) {
++		IOLog("VINCE MDP: not as expected, not used\n");
++		fMdp = 0;
++	}
++}
++
++/* Show the picture of a swap: one layer of the whole display. False: not that. Lock held. */
++bool
++AppleCLCD::mdpFlip(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104), id = 0, flush = 1;
++	uint64_t pa = 0;
++	SweetSurface *s = NULL;
++
++	if (fMdp == 0) {
++		return false;
++	}
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t i = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *a = rec + 0x64 + 16 * layer, *b = rec + 0xc4 + 16 * layer;
++
++		if (!(mask & (1u << layer)) || i == 0) {
++			continue;
++		}
++		if (id != 0 || get32(a, 0) != 0 || get32(a, 4) != 0 || get32(b, 0) != 0 || get32(b, 4) != 0 ||
++		    (get32(b, 8) != 0 && (get32(b, 8) != fShadowW || get32(b, 12) != fShadowH))) {
++			id = 0;
++			break;
++		}
++		id = i;
++	}
++	if (id != 0) {
++		s = sweet_surface_copy(id);
++	}
++	if (s != NULL && s->width == fShadowW && s->height == fShadowH && s->planeCount == 0 && !s->scanNever &&
++	    s->bytesPerElement == 4 && s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->bytesPerRow < 0x10000) {
++		if (s->scanPhys == 0) {
++			s->scanPhys = vince_surface_physical(s);
++			s->scanNever = s->scanPhys == 0;
++			s->scanSeed = ~*(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc);
++		}
++		pa = s->scanPhys;
++	}
++	if (pa == 0) {
++		static uint32_t told;
++
++		if (told < 16) {
++			told++;
++			IOLog("VINCE MDP: swap of surface %u (layers 0x%x) %ux%u format 0x%x is copied\n", id, mask,
++			    s != NULL ? s->width : 0, s != NULL ? s->height : 0, s != NULL ? s->pixelFormat : 0);
++		}
++		OSSafeReleaseNULL(s);
++		if (fMdpOn) {
++			/* back to LK's buffer */
++			MDP_R(MDP_CTL0) = fMdpLayer;
++			__asm__ volatile ("dsb sy");
++			MDP_R(MDP_CTL0 + 0x18) = 0x1u | 1u << 6 | 1u << 17;
++			fMdpOn = false;
++			fPresents = 0;
++		}
++		return false;
++	}
++	/* what the CPU drew must be in memory; what the GPU drew is */
++	uint32_t seed = *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc);
++	if (s == fSurface || s->scanSeed != seed) {
++		uintptr_t at = s->kernelAddress(), end = at + s->allocSize;
++		for (; at < end; at += 64) {
++			__asm__ volatile ("dc cvac, %0" :: "r"(at));
++		}
++		s->scanSeed = seed;
++	}
++	MDP_R(MDP_VIG0 + 0x14) = (uint32_t)pa + s->offset;
++	MDP_R(MDP_VIG0 + 0x24) = s->bytesPerRow;
++	if (!fMdpOn) {
++		uint32_t w = fShadowW, h = fShadowH, v = MDP_VIG0;
++
++		if (sweet_fb_swap_count < 1000) {
++			IOLog("VINCE MDP: showing surface %u at 0x%llx, %ux%u -> %ux%u\n", id, pa, w, h, fOutW, fHeight);
++		}
++		MDP_R(v + 0x00) = h << 16 | w;
++		MDP_R(v + 0x04) = h << 16 | s->bytesPerRow / 4;
++		MDP_R(v + 0x08) = 0;
++		MDP_R(v + 0x0c) = fHeight << 16 | fOutW;
++		MDP_R(v + 0x10) = fBarX;
++		MDP_R(v + 0x28) = 0;
++		MDP_R(v + 0x30) = 0x000236ffu;          /* 4 bytes a pixel: B, G, R, not used */
++		MDP_R(v + 0x34) = 0x03020001u;
++		MDP_R(v + 0x38) = 1u << 31;             /* the pixels past the edges as below */
++		MDP_R(v + 0x70) = 0;
++		MDP_R(v + 0xb4) = 0;
++		for (uint32_t c = 0; c < 3; c++) {
++			MDP_R(v + 0x100 + 16 * c) = 1u << 16;
++			MDP_R(v + 0x104 + 16 * c) = 1u << 16;
++			MDP_R(v + 0x108 + 16 * c) = (h + 1) << 16 | (w + 1);
++		}
++		uint32_t px = (uint32_t)(((uint64_t)w << 21) / fOutW), py = (uint32_t)(((uint64_t)h << 21) / fHeight);
++		MDP_R(v + 0x200) = 0;                   /* no colour conversion */
++		MDP_R(v + 0x210) = px;
++		MDP_R(v + 0x214) = py;
++		MDP_R(v + 0x218) = px;
++		MDP_R(v + 0x21c) = py;
++		MDP_R(v + 0x220) = 0;
++		MDP_R(v + 0x224) = 0;
++		MDP_R(v + 0x204) = 0x55503u;            /* bilinear */
++		/* the mixer: black, and over it (stage 0) the pipe, opaque */
++		MDP_R(MDP_LM0 + 0x08) = 0;
++		MDP_R(MDP_LM0 + 0x10) = 0;
++		MDP_R(MDP_LM0 + 0x20) = 0x100;
++		MDP_R(MDP_LM0 + 0x24) = 0xff;
++		MDP_R(MDP_LM0 + 0x28) = 0;
++		MDP_R(MDP_CTL0) = 2u | 1u << 24;
++		MDP_R(MDP_CTL0 + 0x40) = 0;
++		flush = 1u | 1u << 6 | 1u << 17;
++		fMdpOn = true;
++		fConsolePaused = true;
++		sweet_console_muted = 1;
++	}
++	__asm__ volatile ("dsb sy");
++	MDP_R(MDP_CTL0 + 0x18) = flush;
++	if (s != fShown[0]) {
++		OSSafeReleaseNULL(fShown[2]);
++		fShown[2] = fShown[1];
++		fShown[1] = fShown[0];
++		fShown[0] = s;                          /* keeps the reference */
++	} else {
++		s->release();
++	}
++	return true;
++}
++#endif
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -271,13 +271,19 @@ sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelForma
+ 	}
+ 	s->width = width;
+ 	s->height = height;
+-	s->bytesPerRow = width * 4;
++	s->bytesPerRow = (width * 4 + SWEET_SURFACE_ROW_ALIGN - 1) & ~(SWEET_SURFACE_ROW_ALIGN - 1);
+ 	s->bytesPerElement = 4;
+ 	s->elementWidth = s->elementHeight = 1;
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(s->bytesPerRow * height);
+-	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++	/* in one piece, for the display */
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, s->allocSize,
++	    0x00000000fffff000ull);
++	if (mem == NULL) {
++		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++	}
+ 	if (mem == NULL) {
+ 		s->release();
+ 		return NULL;
+@@ -963,6 +969,11 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (s->scanPhys != 0 && s->id != 1) {
++		vince_surface_flush(s);         /* the GPU may have drawn it since */
++	}
++#endif
+ 	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
+ 		copyClientPixels(s);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -39,6 +39,9 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	uint64_t                  scanPhys;     /* the display reads it from here, or 0 (SweetFramebuffer.cpp) */
++	uint32_t                  scanSeed;     /* when the CPU's cache lines were last written back for the display */
++	bool                      scanNever;    /* not in one piece */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -58,6 +61,14 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++/* VinceGPU.cpp: the address of a surface in one physical piece below 4 GB, or 0; write back and drop its cache lines */
++uint64_t vince_surface_physical(SweetSurface *s);
++void vince_surface_flush(SweetSurface *s);
++extern volatile uint64_t vince_gpu_waited;
++extern volatile uint32_t vince_gpu_submits;
++#endif
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -325,7 +325,11 @@ gpuWait(uint32_t fence, int64_t patienceMs)
+ static bool
+ gpuWaitUser(uint32_t fence, int64_t patienceMs)
+ {
+-	if (gpuWait(fence, patienceMs < 5000 ? patienceMs : 5000)) {
++	uint64_t start = mach_absolute_time();
++	bool done = gpuWait(fence, patienceMs < 5000 ? patienceMs : 5000);
++
++	OSAddAtomic64((SInt64)(mach_absolute_time() - start), (volatile SInt64 *)&vince_gpu_waited);
++	if (done) {
+ 		return true;
+ 	}
+ 	if (patienceMs >= 5000) {
+@@ -376,6 +380,22 @@ gpuSurfaceAddress(SweetSurface *s)
+ 	return pa + s->allocSize <= 0x100000000ull ? pa : 0;
+ }
+ 
++uint64_t
++vince_surface_physical(SweetSurface *s)
++{
++	return gpuSurfaceAddress(s);
++}
++
++void
++vince_surface_flush(SweetSurface *s)
++{
++	gpuFlush((const uint8_t *)s->kernelAddress(), s->allocSize);
++}
++
++/* how long programs waited for the GPU, for the statistics of SweetFramebuffer.cpp */
++volatile uint64_t vince_gpu_waited;
++volatile uint32_t vince_gpu_submits;
++
+ /* ---------------- VinceGPU Service ---------------- */
+ 
+ class VinceGPU : public IOService
+@@ -615,7 +635,8 @@ VinceGPUUserClient::surface(struct vince_gpu_surface *request)
+ 	static uint32_t logged;
+ 	bool describe = request->handle == 0xffffffffu;
+ 	SweetSurface *s = sweet_surface_copy(request->surface);
+-	uint64_t pa = s != NULL && s->memory != NULL ? gpuSurfaceAddress(s) : 0;
++	/* 1: the framebuffer's own, drawn by the CPU only */
++	uint64_t pa = s != NULL && s->memory != NULL && s->id != 1 ? gpuSurfaceAddress(s) : 0;
+ 	struct gpu_buffer *b = NULL;
+ 
+ 	if (pa == 0) {
+@@ -672,7 +693,10 @@ VinceGPUUserClient::cpuTakesSurfaces(void)
+ 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+ 			struct gpu_buffer *b = &fBuffers[i];
+ 			if (b->memory != NULL && b->dirty) {
+-				gpuFlush(b->kernel, b->size);
++				/* a picture for the display: its CPU cache lines are dropped when it is locked */
++				if (b->surface == NULL || b->surface->scanPhys == 0) {
++					gpuFlush(b->kernel, b->size);
++				}
+ 				b->dirty = false;
+ 			}
+ 		}
+@@ -758,6 +782,7 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 	}
+ 
+ 	request->fence = vince_gpu_submit(addresses, words, count);
++	OSIncrementAtomic((volatile SInt32 *)&vince_gpu_submits);
+ 	IOLockUnlock(gGPULock);
+ 
+ 	if (request->fence == 0) {
