@@ -1,0 +1,110 @@
+diff --git a/bsd/dev/vince_audio.c b/bsd/dev/vince_audio.c
+--- a/bsd/dev/vince_audio.c
++++ b/bsd/dev/vince_audio.c
+@@ -440,6 +440,30 @@ tas_init(void)
+ 
+ static struct vsmd_ch ch;
+ 
++/* what the ADSP says of itself: its crash reason, and both halves of the channel */
++static void
++adsp_state(const char *when)
++{
++	uint32_t sz = 0, k = 0;
++	vm_offset_t why = vince_smd_item(423, &sz);
++	char t[96];
++
++	for (; why && k < sizeof(t) - 1 && k < sz; k++) {
++		char cc = *(volatile char *)(why + k);
++		if (!cc) {
++			break;
++		}
++		t[k] = (cc >= 32 && cc < 127) ? cc : '.';
++	}
++	t[k] = 0;
++	printf("VINCE AUDIO: ADSP %s: crash reason \"%s\"\n", when, t);
++	if (ch.info) {
++		volatile uint32_t *w = (volatile uint32_t *)ch.info;
++		printf("VINCE AUDIO: channel %u: ours %x %x %x %x %x, theirs %x %x %x %x %x\n", ch.half, w[0], w[1], w[2], w[3], w[4],
++		    w[5], w[6], w[7], w[8], w[9]);
++	}
++}
++
+ static int
+ adsp_boot(void)
+ {
+@@ -516,21 +540,7 @@ adsp_boot(void)
+ 		vince_smd_sleep(25);
+ 	}
+ 	printf("VINCE AUDIO: no apr_audio_svc channel within 10 s\n");
+-	{
+-		uint32_t sz = 0;
+-		vm_offset_t why = vince_smd_item(423, &sz);
+-		char t[96];
+-		uint32_t k = 0;
+-		for (; why && k < sizeof(t) - 1 && k < sz; k++) {
+-			char cc = *(volatile char *)(why + k);
+-			if (!cc) {
+-				break;
+-			}
+-			t[k] = (cc >= 32 && cc < 127) ? cc : '.';
+-		}
+-		t[k] = 0;
+-		printf("VINCE AUDIO: ADSP crash reason \"%s\"\n", t);
+-	}
++	adsp_state("not up");
+ out:
+ 	if (buf) {
+ 		kfree_data(buf, bufsz);
+@@ -588,7 +598,18 @@ static int
+ apr_recv(unsigned ms, struct apr_hdr *h)
+ {
+ 	int n = vince_smd_recv(&ch, apr_rx, sizeof(apr_rx), ms);
++	static int bad, seen;
+ 
++	if (n < 0 && bad++ < 3) {
++		printf("VINCE AUDIO: bad packet %d\n", n);
++		adsp_state("sent it");
++	}
++	if (n > 0 && seen < 60) {
++		uint32_t w[8] = { 0 };
++		seen++;
++		memcpy(w, apr_rx, MIN((uint32_t)n, sizeof(w)));
++		printf("VINCE AUDIO: <- %d: %08x %08x %08x %08x %08x %08x %08x %08x\n", n, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++	}
+ 	if (n < (int)sizeof(*h)) {
+ 		return 0;
+ 	}
+@@ -644,6 +665,10 @@ apr_cmd(const char *name, uint8_t svc, uint16_t sport, uint16_t dport, uint32_t
+ 		}
+ 	}
+ 	printf("VINCE AUDIO: %s: no answer\n", name);
++	static int dumps;
++	if (dumps++ < 4) {
++		adsp_state("is silent");
++	}
+ 	return -1;
+ }
+ 
+@@ -836,6 +861,12 @@ aud_thread(void *arg, wait_result_t wres)
+ 		vince_smd_sleep(100);
+ 	}
+ 	printf("VINCE AUDIO: DSP services %s\n", w[0] ? "ready" : "not ready");
++	adsp_state("after the first answer");
++	for (int i = 0; i < 3; i++) {
++		w[0] = 0;
++		printf("VINCE AUDIO: again: %d\n", apr_cmd("state again", SVC_CORE, 0, 0, 0, 0x1290c, NULL, 0, 0x1290d, w));
++		vince_smd_sleep(200);
++	}
+ 	for (int i = 0; tas_init() != 0; i++) {
+ 		if (i == 3) {
+ 			goto out;
+@@ -856,6 +887,9 @@ aud_thread(void *arg, wait_result_t wres)
+ 			vince_smd_sleep(10);
+ 			continue;
+ 		}
++		if (fails) {
++			printf("VINCE AUDIO: before start: state %d\n", apr_cmd("state", SVC_CORE, 0, 0, 0, 0x1290c, NULL, 0, 0x1290d, w));
++		}
+ 		if ((r = graph_start()) != 0 || (r = tas_run(1) ? 9 : 0) != 0) {
+ 			printf("VINCE AUDIO: start failed at step %d\n", r);
+ 			fails++;
