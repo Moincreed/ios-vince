@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4229,6 +4229,21 @@ is_io_service_get_busy_state(
+ 	CHECK( IOService, _service, service );
+ 
+ 	*busyState = service->getBusyState();
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	/*
++	 * Some Apple services never get their drivers here and the tree stays busy forever. configd holds all network set-up
++	 * (wifid first) until it is quiet, or for 4 minutes: the drivers of this board start before any process, so say quiet.
++	 */
++	if (*busyState != 0 && service == IOService::getServiceRoot()) {
++		static bool told;
++
++		if (!told) {
++			told = true;
++			IOLog("VINCE IO: registry busy state %u reported as 0\n", *busyState);
++		}
++		*busyState = 0;
++	}
++#endif
+ 
+ 	return kIOReturnSuccess;
+ }
