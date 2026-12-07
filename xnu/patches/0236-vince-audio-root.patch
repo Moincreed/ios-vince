@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -537,6 +537,39 @@ vince_rootfix(void)
+ 	/* a package in the boot image (normally with a newer self test) replaces the built-in one */
+ 	if (vf_package() == 0)
+ 		printf("VINCE ROOTFIX: GPU self test %d\n", vf_write("/usr/libexec/vince-gputest", vince_gputest_bin, vince_gputest_bin_len, 0755));
++	/*
++	 * Sound: CoreAudio needs VirtualAudio.plugin, which the root image has switched off because mediaserverd crashed in it
++	 * without a sound device; and NegroniAudio.driver (from the boot package) is the sound device. Boot-arg vinceaudio=0
++	 * switches both off.
++	 */
++	{
++#define VF_VA "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin"
++#define VF_VAOFF "/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin"
++#define VF_NA "/System/Library/Audio/Plug-Ins/HAL/NegroniAudio.driver"
++#define VF_NAOFF "/System/Library/Audio/Plug-Ins/NegroniAudio.off"
++		int audio = 1;
++
++		(void)PE_parse_boot_argn("vinceaudio", &audio, sizeof(audio));
++		if (audio) {
++			if (!vf_exists(VF_NA "/NegroniAudio") && vf_exists(VF_NAOFF "/NegroniAudio")) {
++				(void)vince_vfs_rename(VF_NAOFF, VF_NA);
++			}
++			if (vf_exists(VF_NA "/NegroniAudio") && !vf_exists(VF_VA "/Info.plist")) {
++				(void)vince_vfs_mkdir("/Library/Audio/Plug-Ins/HAL", 0755);
++				printf("VINCE ROOTFIX: VirtualAudio on: %d\n", vince_vfs_rename(VF_VAOFF, VF_VA));
++			}
++		} else {
++			if (vf_exists(VF_NA "/NegroniAudio")) {
++				(void)vince_vfs_rename(VF_NA, VF_NAOFF);
++			}
++			if (vf_exists(VF_VA "/Info.plist")) {
++				(void)vince_vfs_mkdir("/Library/Audio/Plug-Ins/HAL.disabled", 0755);
++				printf("VINCE ROOTFIX: VirtualAudio off: %d\n", vince_vfs_rename(VF_VA, VF_VAOFF));
++			}
++		}
++		printf("VINCE ROOTFIX: sound: driver %d VirtualAudio %d\n", vf_exists(VF_NA "/NegroniAudio"),
++		    vf_exists(VF_VA "/Info.plist"));
++	}
+ 	/*
+ 	 * duetexpertd (Siri and app suggestions) traps on every start and launchd restarts it on each of its ~60 launch
+ 	 * events (44 crashes in one boot): its job runs a stand-in that checks in its services and drops connections.

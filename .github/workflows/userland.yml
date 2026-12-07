@@ -39,6 +39,20 @@ jobs:
             file "out/vince-$n"
             ls -la "out/vince-$n"
           done
+      # The CoreAudio HAL plug-in of iOSPlus10 (its /dev/negroni-audio interface is what bsd/dev/vince_audio.c offers)
+      - name: Build NegroniAudio.driver
+        run: |
+          set -e
+          git init -q np && cd np
+          git fetch -q --depth 1 https://github.com/akshaynexus/iOSPlus10 146e889430bab755329dde7104cc0fa002f44bfb
+          git checkout -q FETCH_HEAD
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p ../out/NegroniAudio.driver
+          B=../out/NegroniAudio.driver
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -mios-version-min=16.0 -O2 -Wno-four-char-constants             -Wno-multichar -fvisibility=hidden -bundle -framework CoreFoundation userland/audio/NegroniAudio.c -o $B/NegroniAudio
+          cp userland/audio/Info.plist $B/
+          codesign --force -s - $B
+          find $B -type f
       - uses: actions/upload-artifact@v4
         with:
           name: userland-bin
