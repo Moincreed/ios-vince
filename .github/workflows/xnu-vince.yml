@@ -113,7 +113,7 @@ jobs:
           bash build.sh > ../build.log 2>&1
           rc=$?
           tail -40 ../build.log | cut -c1-300
-          grep -nE '(error|Error [0-9]|fatal error|Undefined symbols|FAILED|Hunk)' ../build.log | grep -vE 'Wno-error|Werror|error\.(c|h|o|d)' | cut -c1-400 | head -10 | while read -r l; do [ $rc -ne 0 ] && echo "::error::$l"; done
+          [ $rc -ne 0 ] && grep -nE '(: (fatal )?error: |ld: |Undefined symbols|duplicate symbol|make.*[*][*][*])|Skipping optional patch .*/02[2-9]' ../build.log | cut -c1-400 | head -9 | sed 's/^/::error::/'
           exit $rc
 
       - name: Package build tree
