@@ -1,0 +1,378 @@
+diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -403,8 +403,13 @@ step5_enable_clocks(void)
+ 	/* 1. Ensure GPLL0 active vote */
+ 	reg_write(gcc_va, GCC_APCS_GPLL_ENA_VOTE, reg_read(gcc_va, GCC_APCS_GPLL_ENA_VOTE) | 1u);
+ 
+-	/* 2. Configure GFX3D Core RCG: 100 MHz via GPLL0_DIV2 (0x507) */
+-	reg_write(gcc_va, GCC_GFX3D_CFG_RCGR, 0x507u);
++	/* 2. Configure GFX3D Core RCG via GPLL0_DIV2 (400 MHz): 0x503 is 200 MHz, boot-arg vincegfx= another value */
++	{
++		uint32_t cfg = 0x503u;
++
++		(void)PE_parse_boot_argn("vincegfx", &cfg, sizeof(cfg));
++		reg_write(gcc_va, GCC_GFX3D_CFG_RCGR, cfg);
++	}
+ 	reg_write(gcc_va, GCC_GFX3D_CMD_RCGR, reg_read(gcc_va, GCC_GFX3D_CMD_RCGR) | (1u << 0));
+ 	for (i = 0; i < 1000; i++) {
+ 		if (!(reg_read(gcc_va, GCC_GFX3D_CMD_RCGR) & (1u << 0))) {
+@@ -942,7 +947,9 @@ vince_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t coun
+ 		gpu_fence = 1;
+ 	}
+ 	rb_emit(pkt7(CP_WAIT_MEM_WRITES, 0));
+-	rb_emit(pkt7(CP_MEM_WRITE, 3));
++	/* CACHE_FLUSH_TS: the fence is written when the GPU's caches are in memory */
++	rb_emit(pkt7(46 /* CP_EVENT_WRITE */, 4));
++	rb_emit(4 /* CACHE_FLUSH_TS */);
+ 	rb_emit(GPU_MEM_PA + GPU_SCRATCH_OFF + 0x20);
+ 	rb_emit(0);
+ 	rb_emit(gpu_fence);
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -623,6 +623,15 @@ vince_rootfix(void)
+ 			e5 = vf_write(once, "1\n", 2, 0644);
+ 			printf("VINCE ROOTFIX: web view prefs %d / %d, reduce transparency %d, motion %d, marker %d\n", e1, e2, e3, e4, e5);
+ 		}
++		/*
++		 * Reduce Transparency needs the averageColor filter, which CoreAnimation's CPU renderer does not have: it showed old
++		 * texture memory instead (a purple, striped Control Center). Off again, once.
++		 */
++		if (!vf_exists("/private/var/db/vince-prefs-2")) {
++			e1 = vf_pref_bool(ax, "EnhancedBackgroundContrastEnabled", 0);
++			e2 = vf_write("/private/var/db/vince-prefs-2", "1\n", 2, 0644);
++			printf("VINCE ROOTFIX: reduce transparency off %d, marker %d\n", e1, e2);
++		}
+ 	}
+ 	/*
+ 	 * App extensions (wallpapers, widgets, share sheet, ...): ExtensionFoundation reads the extension points from
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -398,7 +398,31 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	}
+ }
+ 
++/*
++ * dyld asks the policy "AMFI" (op 0x5a, {u64 in, u64 *out}) which DYLD_ variables it may use, and uses none without an
++ * answer. Only backboardd gets one: its graphics driver is an inserted library (vinceenv=backboardd:...).
++ */
++static int
++vince_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t a[2], flags = 0x7b;    /* @paths, path variables, interposing, a library that fails to load is not fatal */
++	char name[24] = "";
++
++	if (call != 0x5a) {
++		return ENOPOLICY;
++	}
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd") != 0) {
++		return ENOPOLICY;
++	}
++	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
++		return EFAULT;
++	}
++	return copyout(&flags, (user_addr_t)a[1], sizeof(flags));
++}
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
++	.mpo_policy_syscall = vince_amfi_syscall,
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
+ };
+ 
+@@ -476,7 +500,7 @@ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+ static mac_policy_handle_t sweet_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf sweet_amfi_mac_conf = {
+-	.mpc_name = "SWEET AMFI",
++	.mpc_name = "AMFI",
+ 	.mpc_fullname = "SWEET built-in Mobile File Integrity",
+ 	.mpc_ops = &sweet_amfi_mac_ops,
+ };
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -32,6 +32,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/system.h>
+ #include <libkern/c++/OSArray.h>
+@@ -721,6 +722,21 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++			/* vincegl=1: in one physical piece, as the GPU has no SMMU (VinceGPU.cpp) */
++			static int vincegl = -1;
++
++			if (vincegl < 0) {
++				uint32_t arg = 0;
++				vincegl = PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) && arg != 0;
++			}
++			if (vincegl && s->planeCount == 0 && s->allocSize <= (16u << 20)) {
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    s->allocSize, 0x00000000fffff000ull);
++			}
++			if (mem == NULL)
++#endif
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+ 		}
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -17,6 +17,7 @@
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include "SweetSurface.h"
+ 
+ extern "C" {
+ uint64_t kvtophys(vm_offset_t va);
+@@ -44,6 +45,7 @@ enum {
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
+ 	kVinceGpuInfo           = 0x70,
++	kVinceGpuSurface        = 0x7e,         /* an IOSurface's memory as a buffer (NegroniGL's number) */
+ 	kVinceGpuGemClose       = 0x72,
+ };
+ 
+@@ -103,15 +105,26 @@ struct drm_gem_close {
+ 	uint32_t handle, pad;
+ };
+ 
++struct vince_gpu_surface {
++	uint32_t surface, handle;               /* in: IOSurface ID; handle 0xffffffff: only describe. out: handle */
++	uint64_t size;
++	uint32_t offset, rowBytes, width, height, pixelFormat, planes;
++};
++
++#define GPU_SUBMIT_BO_WRITE 0x2
++#define GPU_SUBMIT_BOS_MAX 4096
++
+ #define GPU_BUFFERS 1024
+ #define GPU_BUFFER_MAX (256ull << 20)
+ 
+ struct gpu_buffer {
+-	IOBufferMemoryDescriptor *memory;
++	IOMemoryDescriptor *memory;
+ 	uint8_t *kernel;
+ 	uint64_t address;
+ 	uint64_t size;
+ 	uint32_t flags;
++	SweetSurface *surface;  /* imported: the CPU's mappings of it are cached */
++	bool dirty;             /* the GPU writes or wrote it since the CPU's cache lines were last dropped */
+ };
+ 
+ static IOLock *gGPULock = NULL;
+@@ -147,6 +160,40 @@ gpuWait(uint32_t fence, int64_t patienceMs)
+ 	return true;
+ }
+ 
++/* The GPU does not see the CPU's caches: write back and drop the lines of a buffer. */
++static void
++gpuFlush(const uint8_t *p, uint64_t size)
++{
++	uintptr_t a = (uintptr_t)p & ~63ul, end = (uintptr_t)p + size;
++
++	for (; a < end; a += 64) {
++		__asm__ volatile ("dc civac, %0" :: "r"(a));
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/*
++ * The GPU runs without its SMMU, so only physically contiguous surfaces can be given to it (SweetSurface.cpp makes them
++ * so where it can). The address, or 0.
++ */
++static uint64_t
++gpuSurfaceAddress(SweetSurface *s)
++{
++	uintptr_t va = s->kernelAddress();
++	uint64_t pa;
++
++	if (va == 0 || (va & PAGE_MASK)) {
++		return 0;
++	}
++	pa = kvtophys(va);
++	for (uint64_t off = PAGE_SIZE; pa != 0 && off < s->allocSize; off += PAGE_SIZE) {
++		if (kvtophys(va + off) != pa + off) {
++			return 0;
++		}
++	}
++	return pa + s->allocSize <= 0x100000000ull ? pa : 0;
++}
++
+ /* ---------------- VinceGPU Service ---------------- */
+ 
+ class VinceGPU : public IOService
+@@ -218,6 +265,8 @@ private:
+ 	struct gpu_buffer *buffer(uint32_t handle);
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn gemInfo(struct msm_gem_info *request);
++	IOReturn surface(struct vince_gpu_surface *request);
++	void cpuTakesSurfaces(void);
+ 	IOReturn submit(struct msm_gem_submit *request);
+ 	void freeBuffer(struct gpu_buffer *b);
+ 
+@@ -252,8 +301,19 @@ void
+ VinceGPUUserClient::freeBuffer(struct gpu_buffer *b)
+ {
+ 	if (b->memory != NULL) {
++		/* physical addresses: the GPU must not be using the pages when someone else gets them */
++		if (!gpuWait(vince_gpu_last(), 2000)) {
++			printf("VinceGPU: the GPU is stuck, buffer 0x%llx is not freed\n", b->address);
++			b->memory->retain();
++			if (b->surface != NULL) {
++				b->surface->retain();
++			}
++		}
++		if (b->surface != NULL && b->dirty) {
++			gpuFlush(b->kernel, b->size);
++		}
+ 		b->memory->release();
+-		b->memory = NULL;
++		OSSafeReleaseNULL(b->surface);
+ 	}
+ 	bzero(b, sizeof(*b));
+ }
+@@ -344,6 +404,77 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++VinceGPUUserClient::surface(struct vince_gpu_surface *request)
++{
++	static uint32_t logged;
++	bool describe = request->handle == 0xffffffffu;
++	SweetSurface *s = sweet_surface_copy(request->surface);
++	uint64_t pa = s != NULL && s->memory != NULL ? gpuSurfaceAddress(s) : 0;
++	struct gpu_buffer *b = NULL;
++
++	if (pa == 0) {
++		if (logged < 64) {
++			logged++;
++			printf("VinceGPU: surface %u (%ux%u) is not for the GPU\n", request->surface,
++			    s != NULL ? s->width : 0, s != NULL ? s->height : 0);
++		}
++		OSSafeReleaseNULL(s);
++		return kIOReturnNotFound;
++	}
++	request->size = s->allocSize;
++	request->offset = s->offset;
++	request->rowBytes = s->bytesPerRow;
++	request->width = s->width;
++	request->height = s->height;
++	request->pixelFormat = s->pixelFormat;
++	request->planes = s->planeCount;
++	if (describe) {
++		s->release();
++		return kIOReturnSuccess;
++	}
++	IOLockLock(gGPULock);
++	for (uint32_t n = 0; n < GPU_BUFFERS && fBuffers != NULL; n++) {
++		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
++		if (fBuffers[h].memory == NULL) {
++			b = &fBuffers[h];
++			fNextBuffer = h + 1;
++			request->handle = h + 1;
++			bzero(b, sizeof(*b));
++			b->memory = s->memory;
++			b->memory->retain();
++			b->kernel = (uint8_t *)s->kernelAddress();
++			b->address = pa;
++			b->size = s->allocSize;
++			b->surface = s;         /* keeps sweet_surface_copy()'s reference */
++			break;
++		}
++	}
++	IOLockUnlock(gGPULock);
++	if (b == NULL) {
++		s->release();
++		return kIOReturnNoMemory;
++	}
++	return kIOReturnSuccess;
++}
++
++/* After a wait: what the GPU wrote into surfaces is what the CPU must read. */
++void
++VinceGPUUserClient::cpuTakesSurfaces(void)
++{
++	IOLockLock(gGPULock);
++	if (fBuffers != NULL && vince_gpu_done(vince_gpu_last())) {
++		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++			struct gpu_buffer *b = &fBuffers[i];
++			if (b->memory != NULL && b->dirty) {
++				gpuFlush(b->kernel, b->size);
++				b->dirty = false;
++			}
++		}
++	}
++	IOLockUnlock(gGPULock);
++}
++
+ IOReturn
+ VinceGPUUserClient::gemInfo(struct msm_gem_info *request)
+ {
+@@ -375,7 +506,7 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 	uint32_t count = 0;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+-	if (request->nr_bos == 0 || request->nr_cmds == 0 || request->nr_cmds > 16) {
++	if (request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS_MAX || request->nr_cmds == 0 || request->nr_cmds > 16) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 
+@@ -404,6 +535,15 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 		addresses[count] = b->address + cmds[i].submit_offset;
+ 		words[count++] = cmds[i].size / 4;
+ 	}
++	for (uint32_t i = 0; i < request->nr_bos; i++) {
++		struct gpu_buffer *b = buffer(bos[i].handle);
++		if (b != NULL && b->surface != NULL) {
++			gpuFlush(b->kernel, b->size);
++			if (bos[i].flags & GPU_SUBMIT_BO_WRITE) {
++				b->dirty = true;
++			}
++		}
++	}
+ 
+ 	request->fence = vince_gpu_submit(addresses, words, count);
+ 	IOLockUnlock(gGPULock);
+@@ -484,6 +624,7 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		struct msm_submitqueue queue;
+ 		struct msm_submitqueue_query query;
+ 		struct drm_gem_close close;
++		struct vince_gpu_surface surface;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct gpu_buffer *b;
+@@ -549,8 +690,13 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		patience = millisecondsUntil(&r.cpuPrep.timeout);
+ 		if (!gpuWait(vince_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
++		} else {
++			cpuTakesSurfaces();
+ 		}
+ 		break;
++	case kVinceGpuSurface:
++		ret = size == sizeof(r.surface) ? surface(&r.surface) : kIOReturnBadArgument;
++		break;
+ 	case kMsmGemSubmit:
+ 		ret = submit(&r.submit);
+ 		break;
+@@ -558,6 +704,8 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		patience = millisecondsUntil(&r.waitFence.timeout);
+ 		if (!gpuWait(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
++		} else {
++			cpuTakesSurfaces();
+ 		}
+ 		break;
+ 	case kMsmGemMadvise:
