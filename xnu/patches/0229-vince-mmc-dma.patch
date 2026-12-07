@@ -1,0 +1,283 @@
+diff --git a/bsd/dev/vince_mmc.c b/bsd/dev/vince_mmc.c
+--- a/bsd/dev/vince_mmc.c
++++ b/bsd/dev/vince_mmc.c
+@@ -9,7 +9,8 @@
+  *   GCC RCG to 50 MHz, MCI core reset, HC_MODE, power-request acks, VENDOR_SPEC (no HS400 select, default MCLK,
+  *   1.8 V pads), 1.8 V signalling, 400 kHz with a delay after every SDHCI write (the host runs on the card clock),
+  *   CMD0 CMD1 CMD2 CMD3 CMD7, CMD6 to 8-bit and High Speed (volatile EXT_CSD bytes only), 50 MHz.
+- * Data moves by PIO through the buffer data port, polled, one command at a time; no DMA, no interrupts.
++ * Data moves by ADMA2 through a bounce buffer (checked against PIO at init; PIO through the buffer data port when that
++ * fails or with boot-arg mmcdma=0), one command at a time, polled with short sleeps; no interrupts.
+  *
+  * It finds one GPT partition by name (boot-arg mmcroot=, default "userdata") and exposes it as the BSD disk
+  * mmcroot0 (rmmcroot0) with 512-byte sectors. Root on it with rd=mmcroot0. mmcprobe=1 (with any other root) only
+@@ -81,6 +82,8 @@ static void vince_mgreset_start(void);
+ #define INTEN           0x34
+ #define SIGEN           0x38
+ #define HOSTCTL2        0x3c            /* auto CMD12 error | host control 2 << 16 */
++#define ADMA_ERR        0x54
++#define ADMA_ADDR       0x58
+ #define VENDOR_SPEC     0x10c           /* MSM vendor register, on the SDHCI base for the v4 core too */
+ 
+ #define VS_MCLK_MASK    (3u << 8)
+@@ -104,9 +107,11 @@ static void vince_mgreset_start(void);
+ #define RST_DAT         (1u << 26)
+ #define HC_HISPEED      (1u << 2)
+ #define HC_8BIT         (1u << 5)
++#define HC_ADMA2        (2u << 3)       /* 32-bit ADMA2 */
+ #define PWR_18V_ON      (0x0bu << 8)
+ #define HC2_18V         (1u << (16 + 3))
+ 
++#define XM_DMA          (1u << 0)
+ #define XM_BLKCNT       (1u << 1)
+ #define XM_ACMD12       (1u << 2)
+ #define XM_READ         (1u << 4)
+@@ -132,7 +137,7 @@ static void vince_mgreset_start(void);
+ #define RCG_50M         0x011fu, 0u, 0u         /* GPLL0 800 MHz / 16 */
+ 
+ #define SECTOR          512u
+-#define MAX_SECTORS     64u             /* per CMD18, = the bounce buffer */
++#define MAX_SECTORS     512u            /* per CMD18, = the bounce buffer */
+ #define MAX_IO          (1u << 20)      /* what the BSD layer may ask for at once */
+ 
+ static struct {
+@@ -147,9 +152,14 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	bool dma;                       /* ADMA2 works */
+ } vm;
+ 
+-static uint32_t vince_mmc_bounce[MAX_SECTORS * SECTOR / 4];
++#define DMA_CHUNK       4096u           /* one descriptor each: physically contiguous for sure */
++static uint32_t vince_mmc_bounce[MAX_SECTORS * SECTOR / 4] __attribute__((aligned(DMA_CHUNK)));
++/* attributes and length, then the physical address */
++static uint32_t vince_mmc_desc[MAX_SECTORS * SECTOR / DMA_CHUNK][2] __attribute__((aligned(DMA_CHUNK)));
++extern vm_offset_t kvtophys(vm_offset_t va);
+ 
+ static LCK_GRP_DECLARE(vince_mmc_grp, "vince_mmc");
+ static LCK_MTX_DECLARE(vince_mmc_lock, &vince_mmc_grp);
+@@ -243,6 +253,72 @@ wait_int(uint32_t mask, uint32_t ms)
+ 	}
+ }
+ 
++/* Clean and invalidate: the SDCC does not see the caches. */
++static void
++dma_flush(const void *p, size_t n)
++{
++	uintptr_t a = (uintptr_t)p & ~(uintptr_t)63;
++
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (; a < (uintptr_t)p + n; a += 64) {
++		__asm__ volatile ("dc civac, %0" :: "r" (a) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* The bounce buffer's first n sectors as ADMA2 descriptors. */
++static void
++dma_prepare(uint32_t n)
++{
++	uint32_t bytes = n * SECTOR, i = 0;
++
++	for (uint32_t o = 0; o < bytes; o += DMA_CHUNK, i++) {
++		uint32_t k = MIN(bytes - o, DMA_CHUNK);
++
++		vince_mmc_desc[i][0] = (k << 16) | 0x21u | (o + k == bytes ? 2u : 0);  /* transfer, valid, end */
++		vince_mmc_desc[i][1] = (uint32_t)kvtophys((vm_offset_t)vince_mmc_bounce + o);
++	}
++	dma_flush(vince_mmc_desc, sizeof(vince_mmc_desc));
++	dma_flush(vince_mmc_bounce, bytes);
++	hc_wr(HOSTCTL, hc_rd(HOSTCTL) | HC_ADMA2);
++	hc_wr(ADMA_ADDR, (uint32_t)kvtophys((vm_offset_t)vince_mmc_desc));
++}
++
++/*
++ * The end of a DMA transfer of n sectors. At 50 MB/s a page takes about 0.3 ms: once the system is up, the thread
++ * sleeps through it instead of keeping a CPU busy.
++ */
++static int
++dma_wait(uint32_t n, uint32_t ms)
++{
++	uint64_t end = deadline_ms(ms), spin;
++	struct timespec ts = { 0, (long)(MAX(n, 8u) * 10u * 1000u) };
++
++	nanoseconds_to_absolutetime(60 * NSEC_PER_USEC, &spin);
++	spin += mach_absolute_time();
++	for (;;) {
++		bool late = mach_absolute_time() > end;
++		uint32_t s = hc_rd(INTSTS);
++
++		if (s & INT_ERR) {
++			vm.err = s;
++			return EIO;
++		}
++		if (s & INT_XFER) {
++			hc_wr(INTSTS, INT_XFER);
++			return 0;
++		}
++		if (late) {
++			vm.err = s | 0x8000u;
++			return ETIMEDOUT;
++		}
++		if (vm.ready && mach_absolute_time() > spin) {
++			(void)msleep(&vm.dma, NULL, PRIBIO, "vmmc", &ts);
++			ts.tv_nsec = 50 * 1000;
++		}
++	}
++}
++
+ /* The MSM core asks for bus power / IO voltage changes to be confirmed (Linux does it from its pwr_irq). */
+ static void
+ pwrctl_ack(void)
+@@ -461,20 +537,28 @@ mmc_read_once(uint64_t lba, uint32_t n)
+ 		return EINVAL;
+ 	}
+ 	uint32_t xm = XM_READ | XM_BLKCNT | (n > 1 ? XM_MULTI | XM_ACMD12 : 0);
++	bool dma = vm.dma;
++	if (dma) {
++		dma_prepare(n);
++		xm |= XM_DMA;
++	}
+ 	int error = mmc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, F_R1 | C_DATA, xm, n);
+ 	if (!error && (vm.resp & R1_ERR)) {
+ 		vm.err = vm.resp;
+ 		error = EIO;
+ 	}
+ 	uint32_t *w = vince_mmc_bounce;
+-	for (uint32_t b = 0; !error && b < n; b++) {
++	for (uint32_t b = 0; !error && !dma && b < n; b++) {
+ 		error = wait_int(INT_RDREADY, 1000);
+ 		for (uint32_t i = 0; !error && i < SECTOR / 4; i++) {
+ 			*w++ = hc_rd(BUF);
+ 		}
+ 	}
+ 	if (!error) {
+-		error = wait_int(INT_XFER, 1000);
++		error = dma ? dma_wait(n, 2000) : wait_int(INT_XFER, 1000);
++	}
++	if (dma) {
++		dma_flush(vince_mmc_bounce, n * SECTOR);        /* lines read ahead during the transfer */
+ 	}
+ 	if (error) {
+ 		printf("VINCE MMC: read of %u sectors at 0x%llx failed (status 0x%08x)\n", n, lba, vm.err);
+@@ -497,20 +581,25 @@ mmc_write_once(uint64_t rel, uint32_t n)
+ 		return EIO;
+ 	}
+ 	uint32_t xm = XM_BLKCNT | (n > 1 ? XM_MULTI | XM_ACMD12 : 0);
++	bool dma = vm.dma;
++	if (dma) {
++		dma_prepare(n);
++		xm |= XM_DMA;
++	}
+ 	int error = mmc_cmd(n > 1 ? 25 : 24, (uint32_t)lba, F_R1 | C_DATA, xm, n);
+ 	if (!error && (vm.resp & R1_ERR)) {
+ 		vm.err = vm.resp;
+ 		error = EIO;
+ 	}
+ 	const uint32_t *w = vince_mmc_bounce;
+-	for (uint32_t b = 0; !error && b < n; b++) {
++	for (uint32_t b = 0; !error && !dma && b < n; b++) {
+ 		error = wait_int(INT_WRREADY, 1000);
+ 		for (uint32_t i = 0; !error && i < SECTOR / 4; i++) {
+ 			hc_wr(BUF, *w++);
+ 		}
+ 	}
+ 	if (!error) {
+-		error = wait_int(INT_XFER, 5000);       /* programming busy of the last block (and auto CMD12) */
++		error = dma ? dma_wait(n, 5000) : wait_int(INT_XFER, 5000);    /* programming busy of the last block (and auto CMD12) */
+ 	}
+ 	if (error) {
+ 		printf("VINCE MMC: write of %u sectors at 0x%llx failed (status 0x%08x)\n", n, lba, vm.err);
+@@ -620,6 +709,53 @@ mmc_fs_signature(void)
+ 	return "unknown";
+ }
+ 
++/*
++ * Read the start of the partition with PIO and with ADMA2: the same bytes, or DMA stays off. The volume header and the
++ * allocation file are there, so the data is not all zeros.
++ */
++static uint32_t vince_mmc_check[64 * SECTOR / 4];
++
++static void
++mmc_dma_selftest(void)
++{
++	uint32_t on = 1, n = sizeof(vince_mmc_check) / SECTOR;
++	uint64_t t0, t1, t2, ns1, ns2;
++
++	(void)PE_parse_boot_argn("mmcdma", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	t0 = mach_absolute_time();
++	if (mmc_read_sectors(vm.first, n)) {
++		return;
++	}
++	t1 = mach_absolute_time();
++	memcpy(vince_mmc_check, vince_mmc_bounce, sizeof(vince_mmc_check));
++	memset(vince_mmc_bounce, 0xa5, sizeof(vince_mmc_check));
++	absolutetime_to_nanoseconds(t1 - t0, &ns1);
++	vm.dma = true;
++	t1 = mach_absolute_time();
++	int error = mmc_read_once(vm.first, n);
++	t2 = mach_absolute_time();
++	absolutetime_to_nanoseconds(t2 - t1, &ns2);
++	if (error || memcmp(vince_mmc_check, vince_mmc_bounce, sizeof(vince_mmc_check)) != 0) {
++		printf("VINCE MMC: DMA self-test FAILED (%d, status 0x%08x, ADMA 0x%08x), PIO stays\n", error, vm.err,
++		    hc_rd(ADMA_ERR));
++		vm.dma = false;
++		hc_wr(HOSTCTL, hc_rd(HOSTCTL) & ~HC_ADMA2);
++		recover();
++		(void)mmc_resync();
++		return;
++	}
++	t1 = mach_absolute_time();
++	error = mmc_read_sectors(vm.first, MAX_SECTORS);
++	t2 = mach_absolute_time();
++	uint64_t ns3;
++	absolutetime_to_nanoseconds(t2 - t1, &ns3);
++	printf("VINCE MMC: DMA self-test ok: %u KB in %llu us (PIO %llu us), %u KB in %llu us (%d)\n", n / 2, ns2 / 1000,
++	    ns1 / 1000, MAX_SECTORS / 2, ns3 / 1000, error);
++}
++
+ /*
+  * Write path check on a sector nothing uses: past the end of the HFS+ volume (volume header at byte 1024:
+  * blockSize @40, totalBlocks @44, big endian), at least 1 MiB in, inside the partition. Original contents are put
+@@ -781,7 +917,7 @@ vince_mmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = vm.rw ? 1 : 0;
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+-		return 0;                       /* PIO writes complete before strategy returns; card cache is off */
++		return 0;                       /* writes complete before strategy returns; card cache is off */
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+ 		*o = MAX_IO / vm.secsize;
+ 		return 0;
+@@ -874,6 +1010,9 @@ vince_mmc_init(void)
+ 	if (!error) {
+ 		error = mmc_find_partition(want);
+ 	}
++	if (!error) {
++		mmc_dma_selftest();
++	}
+ 	const char *fs = error ? "" : mmc_fs_signature();
+ 	int want_rw = 0;
+ 	if (!error && PE_parse_boot_argn("mmcrw", &want_rw, sizeof(want_rw)) && want_rw) {
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -511,12 +511,13 @@ vince_rootfix(void)
+ 	/*
+ 	 * The update ramdisk that went into the root image left libdispatch on the disk. dyld prefers it to the shared cache's
+ 	 * (the one library it lets a file replace), so every process redirected all the pointers to libdispatch in the cache's
+-	 * constant data: a slow start and megabytes of private memory, each. Boot-arg vincedispatch=1 puts the file back.
++	 * constant data: a slow start and megabytes of private memory, each. But without the file the screen stops at the Apple
++	 * logo, so it stays (or comes back) unless boot-arg vincedispatch=0.
+ 	 */
+ 	{
+ 		static const char disp[] = "/usr/lib/system/libdispatch.dylib";
+ 		static const char off[] = "/usr/lib/system/libdispatch.dylib.vince-off";
+-		uint32_t back = 0;
++		uint32_t back = 1;
+ 
+ 		(void)PE_parse_boot_argn("vincedispatch", &back, sizeof(back));
+ 		if (!back && vf_exists(disp)) {
