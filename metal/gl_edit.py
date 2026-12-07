@@ -189,3 +189,34 @@ ngl_shader_rewrite(struct ngl_state *st, GLuint shader, char *src)
 	uint8_t kind = 0;
 	src = add_functions(src);
 ''')
+# A copy of a surface is made again when the surface has changed: CoreAnimation binds a surface's texture once, as on iOS it
+# is the surface's own memory. Without this a video showed the same few pictures over and over.
+sub(N + 'negronigl.h', '''	GLenum format, type;
+};
+''', '''	GLenum format, type;
+	uint32_t plane;
+};
+''')
+sub(N + 'surface.c', '''	size_t planes = IOSurfaceGetPlaneCount(s);
+	if (!on ||''', '''	size_t planes = IOSurfaceGetPlaneCount(s);
+	GLenum format0 = format, type0 = type;
+	uint32_t seed = IOSurfaceGetSeed(s);
+	if (!on ||''')
+sub(N + 'surface.c', '''	if (err == GL_NO_ERROR) ngl_tex_size(target, 0, (GLsizei)w, (GLsizei)h);
+''', '''	if (err == GL_NO_ERROR) ngl_tex_size(target, 0, (GLsizei)w, (GLsizei)h);
+	if (err == GL_NO_ERROR && st && tex != 0 && tex < NGL_NAMES && strncmp(why, "attach", 6) != 0) {
+		st->copies[tex] = (struct ngl_copy){.surface = (IOSurfaceRef)CFRetain(s), .seed = seed, .format = format0,
+		    .type = type0, .plane = plane};
+	}
+''')
+sub(N + 'surface.c', '''	(void)st; (void)unit; (void)active;
+''', '''	GLuint tex = st != NULL ? st->unit_held[unit] : 0;
+	if (tex == 0 || tex >= NGL_NAMES) return;
+	struct ngl_copy c = st->copies[tex];
+	if (c.surface == NULL || IOSurfaceGetSeed(c.surface) == c.seed) return;
+	if (*active < 0) *active = ngl_active_unit();
+	glActiveTexture(GL_TEXTURE0 + unit);
+	CFRetain(c.surface);
+	plane_copy(c.surface, GL_TEXTURE_2D, c.format, c.type, c.plane, "texImageIOSurface");
+	CFRelease(c.surface);
+''')
