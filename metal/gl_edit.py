@@ -220,3 +220,7 @@ sub(N + 'surface.c', '''	(void)st; (void)unit; (void)active;
 	plane_copy(c.surface, GL_TEXTURE_2D, c.format, c.type, c.plane, "texImageIOSurface");
 	CFRelease(c.surface);
 ''')
+# Jobs go to the kernel when they are flushed, not later from a thread of Mesa's: the display would show a picture that the
+# kernel does not know yet is being drawn (the screen flickered).
+sub(glob.glob('out/gpu/mesa-*/src/freedreno/drm/freedreno_ringbuffer_sp.c')[0],
+    'if (fd_device_threaded_submit(submit->pipe->dev)) {', 'if (0) {')

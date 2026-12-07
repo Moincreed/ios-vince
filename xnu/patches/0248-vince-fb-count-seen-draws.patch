@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -444,13 +444,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			if (fb->fStatSwaps > 10) {
+ 				uint64_t wns = 0;
+ 				absolutetime_to_nanoseconds(waited - fb->fStatWaited, &wns);
+-				IOLog("SWEET FB: %u frames (%u by the hardware, %u late, status 0x%x) in %llu ms, GPU: %u jobs, waited %llu ms\n",
+-				    fb->fStatSwaps, fb->fStatFlips, fb->fStatLate,
++				IOLog("SWEET FB: %u frames (%u by the hardware, %u late, %u seen being drawn, status 0x%x) in %llu ms, GPU: %u jobs, waited %llu ms\n",
++				    fb->fStatSwaps, fb->fStatFlips, fb->fStatLate, fb->fStatUnderruns,
+ 				    fb->fMdp != 0 ? *(volatile uint32_t *)(fb->fMdp + 0x14) : 0, ns / 1000000, vince_gpu_submits - fb->fStatSubmits,
+ 				    wns / 1000000);
+ 			}
+ 			fb->fStatTime = now;
+-			fb->fStatSwaps = fb->fStatFlips = fb->fStatLate = 0;
++			fb->fStatSwaps = fb->fStatFlips = fb->fStatLate = fb->fStatUnderruns = 0;
+ 			if (fb->fMdp != 0) {
+ 				*(volatile uint32_t *)(fb->fMdp + 0x18) = ~0u;
+ 			}
+@@ -694,7 +694,13 @@ vince_fb_wait_hidden(SweetSurface *s)
+ {
+ 	AppleCLCD *fb = gVinceFB;
+ 
+-	if (fb == NULL || !fb->fSwapQueued || s->scanPhys == 0) {
++	if (fb == NULL || s->scanPhys == 0) {
++		return;
++	}
++	if (!fb->fSwapQueued) {
++		if (s == fb->fShown[0] && fb->fMdpOn) {
++			fb->fStatUnderruns++;           /* it is seen being drawn */
++		}
+ 		return;
+ 	}
+ 	IOLockLock(fb->fLock);
