@@ -1,0 +1,72 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -202,7 +202,7 @@ vince_fb_pixels(uint32_t *w, uint32_t *h, uint32_t *stride)
+ 		s->retain();
+ 	}
+ 	IOLockUnlock(gVinceFB->fLock);
+-	if (s != NULL && s != gVinceFB->fSurface) {
++	if (s != NULL) {
+ 		if (gVinceFB->fShot == NULL) {
+ 			gVinceFB->fShot = (uint8_t *)IOMallocZeroData(round_page((uint64_t)*stride * *h));
+ 		}
+@@ -614,6 +614,7 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 	uint32_t mask = get32(rec, 0x104), id = 0, flush = 1;
+ 	uint64_t pa = 0;
+ 	SweetSurface *s = NULL;
++	bool seen = false;
+ 
+ 	if (fMdp == 0) {
+ 		return false;
+@@ -625,6 +626,7 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 		if (!(mask & (1u << layer)) || i == 0) {
+ 			continue;
+ 		}
++		seen = true;
+ 		if (id != 0 || get32(a, 0) != 0 || get32(a, 4) != 0 || get32(b, 0) != 0 || get32(b, 4) != 0 ||
+ 		    (get32(b, 8) != 0 && (get32(b, 8) != fShadowW || get32(b, 12) != fShadowH))) {
+ 			id = 0;
+@@ -632,6 +634,9 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 		}
+ 		id = i;
+ 	}
++	if (!seen && fMdpOn) {
++		return true;                            /* no new picture */
++	}
+ 	if (id != 0) {
+ 		s = sweet_surface_copy(id);
+ 	}
+@@ -665,7 +670,7 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 	}
+ 	/* what the CPU drew must be in memory; what the GPU drew is */
+ 	uint32_t seed = *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc);
+-	if (s == fSurface || s->scanSeed != seed) {
++	if (s->scanSeed != seed) {
+ 		uintptr_t at = s->kernelAddress(), end = at + s->allocSize;
+ 		for (; at < end; at += 64) {
+ 			__asm__ volatile ("dc cvac, %0" :: "r"(at));
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -970,7 +970,7 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+ 		return kIOReturnNotFound;
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+-	if (s->scanPhys != 0 && s->id != 1) {
++	if (s->scanPhys != 0) {
+ 		vince_surface_flush(s);         /* the GPU may have drawn it since */
+ 	}
+ #endif
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -635,8 +635,7 @@ VinceGPUUserClient::surface(struct vince_gpu_surface *request)
+ 	static uint32_t logged;
+ 	bool describe = request->handle == 0xffffffffu;
+ 	SweetSurface *s = sweet_surface_copy(request->surface);
+-	/* 1: the framebuffer's own, drawn by the CPU only */
+-	uint64_t pa = s != NULL && s->memory != NULL && s->id != 1 ? gpuSurfaceAddress(s) : 0;
++	uint64_t pa = s != NULL && s->memory != NULL ? gpuSurfaceAddress(s) : 0;
+ 	struct gpu_buffer *b = NULL;
+ 
+ 	if (pa == 0) {
