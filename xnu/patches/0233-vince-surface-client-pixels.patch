@@ -1,0 +1,129 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -391,6 +391,8 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	user_addr_t   clientAddress;    /* IOSurfaceAddress: the creator's own pixels */
++	uint32_t      clientSize;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -444,6 +446,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
++	void copyClientPixels(SweetSurface *s);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -711,6 +714,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++	user_addr_t clientAddress = 0;
++	uint32_t clientSize = 0;
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+ 		props->release();
+@@ -745,6 +750,30 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
++			/*
++			 * IOSurfaceAddress: a surface over the creator's own memory (CoreAnimation's
++			 * pictures). A copy here, as that memory is not in one physical piece: taken now
++			 * and again at each lock for writing.
++			 */
++			OSNumber *an = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++			if (an != NULL && an->unsigned64BitValue() != 0) {
++				uint64_t end = (uint64_t)s->offset +
++				    (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++				clientSize = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++				if (clientSize == 0 || s->planeCount == 0) {
++					clientSize = end < s->allocSize ? (uint32_t)end : s->allocSize;
++				}
++				clientSize = clientSize < s->allocSize ? clientSize : s->allocSize;
++				clientAddress = (user_addr_t)an->unsigned64BitValue();
++				int err = copyin(clientAddress, mem->getBytesNoCopy(), clientSize);
++				static uint32_t logged;
++				if (logged < 8) {
++					logged++;
++					IOLog("SWEET SURF: client pixels 0x%llx, %u bytes: %d
++",
++					    (uint64_t)clientAddress, clientSize, err);
++				}
++			}
+ 			s->memory = mem;
+ 			s->mapCache = kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
+@@ -766,6 +795,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		return ret;
+ 	}
+ 	ret = returnSurface(s, args);   /* takes the creator's user count */
++	if (ret == kIOReturnSuccess && clientAddress != 0) {
++		IOLockLock(fLock);
++		SweetSurfaceRef *ref = findRef(s->id, NULL);
++		if (ref != NULL && ref->surface == s) {
++			ref->clientAddress = clientAddress;
++			ref->clientSize = clientSize;
++		}
++		IOLockUnlock(fLock);
++	}
+ 	s->release();
+ 	return ret;
+ }
+@@ -821,6 +859,12 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case 6:         /* wrap a client's image */
++	case 7:         /* wrap a client's memory */
++		/* Not done here; refused, CoreAnimation uploads the picture itself. */
++		sweet_surf_log_once("wrap refused, sel", selector);
++		return kIOReturnUnsupported;
++
+ 	default:
+ 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+@@ -870,14 +914,38 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ 	return s;
+ }
+ 
++/* A surface made over this client's own memory: its pixels again. */
++void
++IOSurfaceRootUserClient::copyClientPixels(SweetSurface *s)
++{
++	user_addr_t address = 0;
++	uint32_t size = 0;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(s->id, NULL);
++	if (ref != NULL && ref->surface == s) {
++		address = ref->clientAddress;
++		size = ref->clientSize;
++	}
++	IOLockUnlock(fLock);
++	if (address != 0 && current_task() == fTask) {
++		uintptr_t k = s->kernelAddress();
++		if (k != 0) {
++			(void)copyin(address, (void *)k, size);
++		}
++	}
++}
++
+ IOReturn
+-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
++IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+     void *, void *, void *)
+ {
+ 	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
++		copyClientPixels(s);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;

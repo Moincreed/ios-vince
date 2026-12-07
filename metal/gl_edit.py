@@ -34,3 +34,42 @@ sub(N + 'surface.c', '''		    why, IOSurfaceGetID(s), (unsigned)w, (unsigned)h, 
 ''')
 # the test runs as a launchd job: its output goes to the kernel console
 sub(N + 'tools/ngl_test.c', 'setenv("NEGRONIGL_LOG", "stderr", 0);', 'setenv("NEGRONIGL_LOG", "console", 0);')
+# The log: backboardd closes file descriptors it did not open, so the console is opened again when a write fails.
+sub(N + 'log.c', '''		(void)write(log_fd, line, (size_t)n);
+''', '''		if (write(log_fd, line, (size_t)n) < 0) {
+			log_open();
+			if (log_fd >= 0) (void)write(log_fd, line, (size_t)n);
+		}
+''')
+sub(N + 'log.c', '''		log_fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NOCTTY);
+''', '''		int fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NOCTTY);
+		log_fd = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 200) : -1;
+		if (log_fd < 0) log_fd = fd;
+		else close(fd);
+''')
+sub(N + 'eagl.c', 'ngl_env_on("NEGRONIGL_GLERR", false)', 'ngl_env_on("NEGRONIGL_GLERR", true)')
+# The first picture uploads, and any that fail, in the log.
+sub(N + 'eagl.c', '''	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+	NGL_POST(301);
+''', '''	GLenum before = glGetError();
+	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+	GLenum after = glGetError();
+	static unsigned uploads, failed;
+	if ((pixels != NULL && uploads < 40 && ++uploads) || (after != GL_NO_ERROR && failed < 40 && ++failed)) {
+		ngl_log("negronigl: TexImage2D level %d %dx%d %#x/%#x/%#x data %d: error %#x (before %#x)", level, width, height,
+		    internalformat, format, type, pixels != NULL, after, before);
+	}
+''')
+sub(N + 'eagl.c', '''	return ngl_bind_surface(s, NGL_TGT((GLenum)target), (GLenum)format, (GLenum)type, plane, "texImageIOSurface");
+}
+
+/* the public''', '''	BOOL ok = ngl_bind_surface(s, NGL_TGT((GLenum)target), (GLenum)format, (GLenum)type, plane, "texImageIOSurface");
+	static unsigned binds, failed;
+	if ((ok && binds < 40 && ++binds) || (!ok && failed < 40 && ++failed)) {
+		ngl_log("negronigl: texImageIOSurface %u fmt %#x %ux%u %#lx/%#lx/%#lx: %s", IOSurfaceGetID(s), IOSurfaceGetPixelFormat(s),
+		    w, h, (unsigned long)ifmt, (unsigned long)format, (unsigned long)type, ok ? "ok" : "FAILED");
+	}
+	return ok;
+}
+
+/* the public''')
