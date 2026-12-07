@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         continue-on-error: true
-        run: bash metal/gl.sh
+        run: bash metal/gl.sh || tail -50 "$RUNNER_TEMP/gl/out/build.log"
       - name: Publish to gl-builds branch
         if: always()
         env:
