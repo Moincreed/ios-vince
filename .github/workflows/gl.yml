@@ -1,0 +1,39 @@
+name: gl
+
+# OpenGL ES on the Adreno 506 (metal/gl.sh). The log and libraries go to the branch gl-builds.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/gl.yml"
+      - "metal/gl.sh"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      P10_REV: 146e889430bab755329dde7104cc0fa002f44bfb
+      HACKIOS_REV: b4c5513e2df93689895d21fd3b93b723a7bcfdd3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        continue-on-error: true
+        run: bash metal/gl.sh
+      - name: Publish to gl-builds branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/pub" && cd "$RUNNER_TEMP/pub"
+          cp "$RUNNER_TEMP"/gl/out/* . 2>/dev/null || true
+          git init -q -b gl-builds
+          echo "${{ github.sha }}" > SOURCE_COMMIT
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "gl for ${{ github.sha }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" gl-builds
