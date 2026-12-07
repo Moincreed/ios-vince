@@ -220,7 +220,43 @@ sub(N + 'surface.c', '''	(void)st; (void)unit; (void)active;
 	plane_copy(c.surface, GL_TEXTURE_2D, c.format, c.type, c.plane, "texImageIOSurface");
 	CFRelease(c.surface);
 ''')
-# Jobs go to the kernel when they are flushed, not later from a thread of Mesa's: the display would show a picture that the
-# kernel does not know yet is being drawn (the screen flickered).
-sub(glob.glob('out/gpu/mesa-*/src/freedreno/drm/freedreno_ringbuffer_sp.c')[0],
-    'if (fd_device_threaded_submit(submit->pipe->dev)) {', 'if (0) {')
+# Mesa gives jobs to the kernel from a thread of its own: a flush waits until that has been done, or the display shows a
+# picture that the kernel does not know yet is being drawn (the screen flickered).
+F = glob.glob('out/gpu/mesa-*/src/freedreno/drm/freedreno_ringbuffer_sp.c')[0]
+sub(F, '''static void
+fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+{
+''', '''static unsigned ngl_jobs_given, ngl_jobs_done;
+void ngl_jobs_wait(void);
+
+void
+ngl_jobs_wait(void)
+{
+   pthread_mutex_lock(&flush_mtx);
+   unsigned last = ngl_jobs_given;
+   while ((int)(ngl_jobs_done - last) < 0)
+      pthread_cond_wait(&flush_cnd, &flush_mtx);
+   pthread_mutex_unlock(&flush_mtx);
+}
+
+static void
+fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+{
+''')
+sub(F, '''   pipe->last_submit_fence = fd_submit->base.fence;
+   pthread_cond_broadcast(&flush_cnd);
+''', '''   pipe->last_submit_fence = fd_submit->base.fence;
+   ngl_jobs_done++;
+   pthread_cond_broadcast(&flush_cnd);
+''')
+sub(F, '''   if (fd_device_threaded_submit(submit->pipe->dev)) {
+      util_queue_add_job(''', '''   pthread_mutex_lock(&flush_mtx);
+   ngl_jobs_given++;
+   pthread_mutex_unlock(&flush_mtx);
+   if (fd_device_threaded_submit(submit->pipe->dev)) {
+      util_queue_add_job(''')
+sub(N + 'view.c', '''		glFlush();
+''', '''		extern void ngl_jobs_wait(void);
+		glFlush();
+		ngl_jobs_wait();
+''')

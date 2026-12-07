@@ -1,0 +1,355 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -40,6 +40,10 @@ extern void vince_adreno_init(void);
+ /* counts touches and keys from the hardware: an unattended test run (vince_ctl.c) stops when someone uses the phone */
+ volatile uint32_t vince_user_input;
+ 
++/* the display (iokit/Kernel/arm/VinceBacklight.cpp): while it is off, the touch screen is too */
++extern volatile int vince_display_off;
++extern void vince_display_power(int on);
++
+ #define SPMI_CORE_PA    0x0200f000u
+ #define SPMI_CNFG_PA    0x0200a000u
+ #define SPMI_OBS_PA     0x02c00000u
+@@ -173,7 +177,7 @@ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
+-	unsigned errors = 0;
++	unsigned errors = 0, dark = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -188,9 +192,20 @@ keys_thread(void *arg, wait_result_t result)
+ 				state[k] = now[k];
+ 				printf("VINCE INPUT: key %d %s\n", k, state[k] ? "down" : "up");
+ 				vince_user_input += 8;
++				if (k == 0 && state[k] && vince_display_off) {
++					dark = 1;
++				}
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
++		/* never leave a dark screen behind: light it 3 s after the power button if iOS did not */
++		if (!vince_display_off) {
++			dark = 0;
++		} else if (dark && ++dark > 150) {
++			printf("VINCE INPUT: the display stayed off after the power button, turning it on\n");
++			dark = 0;
++			vince_display_power(1);
++		}
+ 		in_sleep(&keys_chan, 20);
+ 	}
+ }
+@@ -482,7 +497,7 @@ touch_thread(void *arg, wait_result_t result)
+ 			if (!r) {
+ 				for (int i = 0; i < VINCE_TOUCH_FINGERS; i++) {
+ 					const uint8_t *p = d + 8 * i;
+-					int down = p[0] == 1 || p[0] == 2;     /* finger, stylus */
++					int down = (p[0] == 1 || p[0] == 2) && !vince_display_off;     /* finger, stylus */
+ 					vince_user_input += (uint32_t)down;
+ 					sweet_hid_touch(i, down, p[1] | p[2] << 8, p[3] | p[4] << 8);
+ 				}
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -23,6 +23,7 @@ void vince_rootfix(void);
+ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
+ extern int vince_vfs_rename(const char *from, const char *to);
+ extern int vince_vfs_mkdir(const char *path, int mode);
++extern int vince_vfs_symlink(const char *to, const char *path);
+ extern int vince_mmc_part_read(const char *name, uint64_t rel, uint32_t n, void *dst);
+ 
+ static int
+@@ -748,5 +749,23 @@ vince_rootfix(void)
+ 			printf("VINCE ROOTFIX: poster store moved aside: %d\n", vince_vfs_rename(VF_POSTERS, aside));
+ 		}
+ 	}
++	/* Time zone: nothing had ever set one, so iOS used its default, Pacific. Once; Settings can change it afterwards. */
++	if (!vf_exists("/private/var/db/vince-tz-1")) {
++		static const char *const zones[] = {
++			"/var/db/timezone/zoneinfo/Asia/Kolkata", "/usr/share/zoneinfo/Asia/Kolkata",
++			"/usr/share/zoneinfo.default/Asia/Kolkata",
++		};
++
++		for (unsigned i = 0; i < sizeof(zones) / sizeof(zones[0]); i++) {
++			if (vf_exists(zones[i])) {
++				(void)vince_vfs_mkdir("/private/var/db/timezone", 0755);
++				e1 = vince_vfs_rename("/private/var/db/timezone/localtime", "/private/var/db/timezone/localtime.vince-old");
++				e2 = vince_vfs_symlink(zones[i], "/private/var/db/timezone/localtime");
++				e3 = e2 ? -1 : vf_write("/private/var/db/vince-tz-1", "1\n", 2, 0644);
++				printf("VINCE ROOTFIX: time zone %s: %d / %d / %d\n", zones[i], e1, e2, e3);
++				break;
++			}
++		}
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9687,6 +9687,7 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ /* for the root fix-ups (bsd/dev/vince_rootfix.c): kernel strings, kernel credentials */
+ int vince_vfs_rename(const char *from, const char *to);
+ int vince_vfs_mkdir(const char *path, int mode);
++int vince_vfs_symlink(const char *to, const char *path);
+ static int mkdir1at(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap, int fd, enum uio_seg segflg);
+ 
+ int
+@@ -9696,6 +9697,12 @@ vince_vfs_rename(const char *from, const char *to)
+ 	           UIO_SYSSPACE, 0);
+ }
+ 
++int
++vince_vfs_symlink(const char *to, const char *path)
++{
++	return symlinkat_internal(vfs_context_kernel(), CAST_USER_ADDR_T(to), AT_FDCWD, CAST_USER_ADDR_T(path), UIO_SYSSPACE);
++}
++
+ int
+ vince_vfs_mkdir(const char *path, int mode)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,15 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
++extern "C" void vince_display_power(int on);
++
++/* what a swap shows is in use until the next is on the screen, as IOSurfaceIsInUse() sees it (SweetSurface.cpp) */
++static void
++vince_surface_use(SweetSurface *s, SInt32 delta)
++{
++	OSAddAtomic(delta, (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + 0x18));
++}
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -153,6 +162,8 @@ public:
+ 	/* a swap waits here for the GPU and the panel, while iOS goes on with the next one */
+ 	uint8_t       fQueued[SWEET_FB_SWAP_REC_SIZE], fFlipping[SWEET_FB_SWAP_REC_SIZE];
+ 	bool          fSwapQueued;
++	SweetSurface *fUseQueued, *fUseShown;   /* with a use count from here, so that backboardd does not draw into them */
++	uint32_t      fIds[8], fIdCount;
+ 	uint32_t      fSwapSubmits;
+ 	thread_t      fFlipThread;
+ 	static void flipThread(void *arg, wait_result_t w);
+@@ -448,6 +459,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				    fb->fStatSwaps, fb->fStatFlips, fb->fStatLate, fb->fStatUnderruns,
+ 				    fb->fMdp != 0 ? *(volatile uint32_t *)(fb->fMdp + 0x14) : 0, ns / 1000000, vince_gpu_submits - fb->fStatSubmits,
+ 				    wns / 1000000);
++				IOLog("SWEET FB: the last swaps: %u %u %u %u %u %u %u %u\n", fb->fIds[0], fb->fIds[1], fb->fIds[2],
++				    fb->fIds[3], fb->fIds[4], fb->fIds[5], fb->fIds[6], fb->fIds[7]);
+ 			}
+ 			fb->fStatTime = now;
+ 			fb->fStatSwaps = fb->fStatFlips = fb->fStatLate = fb->fStatUnderruns = 0;
+@@ -545,6 +558,18 @@ static uint64_t sweet_fb_swap_count;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	SweetSurface *use = NULL;
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS && use == NULL; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++
++		if ((get32(rec, 0x104) & (1u << layer)) && id != 0) {
++			use = sweet_surface_copy(id);
++			fIds[fIdCount++ % 8] = id;
++		}
++	}
++#endif
+ 	IOLockLock(fLock);
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	fStatSwaps++;
+@@ -555,6 +580,11 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			IOLockSleep(fLock, &fSwapQueued, THREAD_UNINT);
+ 		}
+ 		fSwapSubmits = vince_gpu_submits;
++		if (use != NULL) {
++			vince_surface_use(use, 1);
++			fUseQueued = use;
++			use = NULL;
++		}
+ 		memcpy(fQueued, rec, SWEET_FB_SWAP_REC_SIZE);
+ 		fSwapQueued = true;
+ 		IOLockWakeup(fLock, fQueued, true);
+@@ -572,6 +602,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	OSSafeReleaseNULL(use);
++#endif
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+@@ -683,6 +716,14 @@ AppleCLCD::flipThread(void *arg, __unused wait_result_t w)
+ 			fb->mdpTaken();
+ 		}
+ 		IOLockLock(fb->fLock);
++		if (fb->fUseQueued != NULL) {
++			if (fb->fUseShown != NULL) {
++				vince_surface_use(fb->fUseShown, -1);
++				fb->fUseShown->release();
++			}
++			fb->fUseShown = fb->fUseQueued;
++			fb->fUseQueued = NULL;
++		}
+ 		fb->fSwapQueued = false;
+ 		IOLockWakeup(fb->fLock, &fb->fSwapQueued, false);
+ 	}
+@@ -1145,13 +1186,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			/*
+-			 * VINCE: the Redmi 5 Plus LCD keeps its backlight on, so the
+-			 * "display off" fade leaves a lit black screen that looks dead.
+-			 * Keep presenting frames; log the request so the state is visible.
++			 * VINCE: an LCD, so black pixels are still lit: the backlight goes out instead
++			 * (VinceBacklight.cpp) and frames keep being presented.
+ 			 */
+-			if (args->scalarInput[0] == 0) {
+-				IOLog("SWEET FB: display off requested - ignored on vince\n");
+-			}
++			vince_display_power(args->scalarInput[0] != 0);
+ 			bool off = false;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+@@ -1160,7 +1198,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			IOLog("SWEET FB: display %llu\n", (unsigned long long)args->scalarInput[0]);
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -84,7 +84,13 @@ vince_rtc_setup(void)
+ 	if (vince_pmic_init() == 0 && vince_pmic_rtc_seconds(&sec) == 0) {
+ 		vince_rtc_ok = true;
+ 		/* a stored offset is believed when it puts the clock between the build time and ten years later */
+-		if (vince_pmic_load_offset(&off) == 0 && (long)off + sec >= build - 86400 && (long)off + sec < build + 315360000L) {
++		int e = -1;
++
++		for (int i = 0; i < 20 && (e = vince_pmic_load_offset(&off)) != 0; i++) {
++			IODelay(500);
++		}
++		IOLog("VINCE RTC: %u s, stored offset read %d: %u, build %ld\n", sec, e, off, build);
++		if (e == 0 && (long)off + sec >= build - 86400 && (long)off + sec < build + 315360000L) {
+ 			vince_rtc_offset = off;
+ 			IOLog("VINCE RTC: stored offset %u, clock %ld\n", off, (long)off + sec);
+ 		} else {
+diff --git a/iokit/Kernel/arm/VinceBacklight.cpp b/iokit/Kernel/arm/VinceBacklight.cpp
+--- a/iokit/Kernel/arm/VinceBacklight.cpp
++++ b/iokit/Kernel/arm/VinceBacklight.cpp
+@@ -32,11 +32,18 @@ extern "C" int vince_pmic_write(unsigned ppid, unsigned reg, uint8_t val);
+ #define BL_MAX_NITS             500u            /* nits that map to the full WLED scale */
+ #define BL_PARAM_MAX            65536u          /* IODisplayParameters.brightness range: 0 .. 1.0 in 16.16 */
+ 
++/* display off (power button, auto-lock): the backlight goes out and the touch screen is ignored (vince_input.c) */
++extern "C" {
++volatile int vince_display_off;
++void vince_display_power(int on);
++}
++
+ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void displayPower(bool on);
+ private:
+ 	IOLock *fLock;
+ 	uint8_t fStrings;       /* bit n: string n enabled */
+@@ -45,10 +52,32 @@ private:
+ 	unsigned fLogs;
+ 	void publishLevel(void);
+ 	void setLevel(unsigned level);
++	void writeLevel(unsigned level);
+ 	void handle(const OSSymbol *key, OSObject *value);
+ };
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
++static AppleARMBacklight *gVinceBacklight;
++
++extern "C" void
++vince_display_power(int on)
++{
++	if (gVinceBacklight) {
++		gVinceBacklight->displayPower(on != 0);
++	}
++}
++
++void
++AppleARMBacklight::displayPower(bool on)
++{
++	IOLockLock(fLock);
++	if (on == (vince_display_off != 0) && fHw) {
++		writeLevel(on ? fLevel : 0);
++		vince_display_off = !on;
++	}
++	IOLockUnlock(fLock);
++}
++
+ void
+ AppleARMBacklight::publishLevel(void)
+ {
+@@ -76,15 +105,25 @@ AppleARMBacklight::publishLevel(void)
+ void
+ AppleARMBacklight::setLevel(unsigned level)
+ {
+-	int e = 0;
+-
+ 	if (level > WLED_MAX) {
+ 		level = WLED_MAX;
+ 	}
+ 	if (level < WLED_MIN) {
+ 		level = WLED_MIN;
+ 	}
+-	if (fHw) {
++	if (!vince_display_off) {
++		writeLevel(level);
++	}
++	fLevel = level;
++}
++
++void
++AppleARMBacklight::writeLevel(unsigned level)
++{
++	int e = -1;
++
++	for (int tries = 0; fHw && e && tries < 10; tries++) {
++		e = 0;
+ 		for (unsigned n = 0; n < 4 && !e; n++) {
+ 			if (fStrings & (1u << n)) {
+ 				e = vince_pmic_write(WLED_SINK, WLED_SINK_BRIGHT(n), level & 0xFF);
+@@ -99,12 +138,11 @@ AppleARMBacklight::setLevel(unsigned level)
+ 		if (!e) {
+ 			e = vince_pmic_write(WLED_SINK, WLED_SINK_SYNC, 0);
+ 		}
+-		if (e) {
++		if (e && tries == 9 && !vince_display_off) {
+ 			IOLog("VINCE BACKLIGHT: write failed %d, hardware writes off\n", e);
+ 			fHw = false;
+ 		}
+ 	}
+-	fLevel = level;
+ }
+ 
+ void
+@@ -212,6 +250,7 @@ AppleARMBacklight::start(IOService *provider)
+ 	}
+ 	setProperty("backlight-control", true);
+ 	publishLevel();
++	gVinceBacklight = this;
+ 	registerService();
+ 	return true;
+ }
