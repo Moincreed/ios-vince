@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/vince_speed.c b/bsd/dev/vince_speed.c
+--- a/bsd/dev/vince_speed.c
++++ b/bsd/dev/vince_speed.c
+@@ -213,6 +213,11 @@ speed_thread(void *arg, wait_result_t w)
+ 	}
+ 	(void)vince_pmic_read(S5, 0x04, &type);
+ 	int e = vince_pmic_read(S5, S5_VSET, &v);
++	/* another user of the PMIC's bus can spoil a read */
++	for (int i = 0; i < 20 && (e || v < 138 || v > 190); i++) {
++		vince_smd_sleep(50);
++		e = vince_pmic_read(S5, S5_VSET, &v);
++	}
+ 	(void)vince_pmic_read(S5, 0x42, &v2);
+ 	printf("VINCE SPEED: S5 type %#x voltage %#x (%u mV) %#x %d, PLL mode %#x L %u, muxes %#x %#x, %d dC\n", type, v,
+ 	    80u + 5u * v, v2, e, r32(pll), r32(pll + 8), r32(c0 + 0x54), r32(c1 + 0x54), temperature());
+@@ -224,6 +229,11 @@ speed_thread(void *arg, wait_result_t w)
+ 		v = (uint8_t)MIN(v + 4u, (mv - 80u + 4u) / 5u);
+ 		e = vince_pmic_write(S5, S5_VSET, v);
+ 		delay(50);
++		for (int i = 0; i < 20 && (e || vince_pmic_read(S5, S5_VSET, &v2) || v2 != v); i++) {
++			vince_smd_sleep(20);
++			e = vince_pmic_write(S5, S5_VSET, v);
++			delay(50);
++		}
+ 		if (e || vince_pmic_read(S5, S5_VSET, &v2) || v2 != v) {
+ 			printf("VINCE SPEED: voltage not set (%d, %#x)\n", e, v2);
+ 			goto out;
