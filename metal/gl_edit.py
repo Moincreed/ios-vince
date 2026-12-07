@@ -82,3 +82,109 @@ sub(N + 'surface.c', '''	if (format == 0) {              /* CA did not say''', '
 		type = GL_UNSIGNED_BYTE;
 	} else if (format == 0) {       /* CA did not say''')
 sub(N + 'surface.c', 'ngl_copy_forget(st, tex); ngl_set_swizzle(st, target, false); }', 'ngl_copy_forget(st, tex); ngl_set_swizzle(st, target, argb); }')
+# CoreAnimation's OpenGL renderer has no shader for its functions 0x2d (vibrantColorMatrix: the lock screen's clock) and
+# 0x14 (a colour matrix on premultiplied colours), and drops what is drawn with them. Its table of shader expressions gets
+# one for each, and the shader rewriter adds what they call. Idea and formulas: ios-sailfish tools/sweetgl/eagl.c.
+sub(N + 'eagl.c', '''void
+ngl_eagl_install(void)
+{
+''', r'''#include <mach/mach.h>
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+
+static bool
+write_const(void *at, const void *val, size_t len, vm_prot_t back)
+{
+	vm_address_t page = (vm_address_t)at & ~(vm_address_t)vm_page_mask;
+	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy(at, val, len);
+	vm_protect(mach_task_self(), page, vm_page_size, FALSE, back);
+	return true;
+}
+
+static void
+install_texfns(void)
+{
+	static const struct { uint8_t fn; const char *expr; } fns[] = {{0x2d, "ngl_vcm(color * s0)"}, {0x14, "ngl_cm4(s0)"}};
+	size_t len = 0;
+	const char *cache = _dyld_get_shared_cache_range(&len);
+	if (cache == NULL || len < 0x55b48a10) {
+		return;
+	}
+	/* 20H392 of the iPhone X: tex_fragment_shaders, and create_shader's table of the uniforms each function has (0: color_matrix) */
+	const char **table = (const char **)(cache + 0x55b48a10);
+	uint8_t *cases = (uint8_t *)(cache + 0x855e1e4 - 0x11);
+	if (memcmp(cases + 0x11, "\0\0\0\xde\0\0\0\xde\xde\x0f\x0f\xde", 12) != 0 || table[0x13] == NULL ||
+	    strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0) {
+		ngl_log("negronigl: not the QuartzCore known: no vibrant colours");
+		return;
+	}
+	for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) {
+		uint8_t zero = 0;
+		bool ok = table[fns[i].fn] == NULL && cases[fns[i].fn] == 0xde &&
+		    write_const(&cases[fns[i].fn], &zero, 1, VM_PROT_READ | VM_PROT_EXECUTE) &&
+		    write_const(&table[fns[i].fn], &fns[i].expr, sizeof(char *), VM_PROT_READ);
+		ngl_log("negronigl: function %#x = %s: %s", fns[i].fn, fns[i].expr, ok ? "installed" : "FAILED");
+	}
+}
+
+void
+ngl_eagl_install(void)
+{
+	install_texfns();
+''')
+sub(N + 'shaders.c', '''char *
+ngl_shader_rewrite(struct ngl_state *st, GLuint shader, char *src)
+{
+	uint8_t kind = 0;
+''', r'''static const char vcm_func[] =
+    "lowp vec4 ngl_vcm(lowp vec4 s) {\n"
+    "  lowp vec4 d = gl_LastFragData[0];\n"
+    "  lowp vec4 u = vec4(d.rgb / max(d.a, .005), d.a);\n"
+    "  u = u.r * color_matrix[0] + u.g * color_matrix[1] + u.b * color_matrix[2] + u.a * color_matrix[3] + color_matrix[4];\n"
+    "  u.a = clamp(u.a, 0., 1.);\n"
+    "  u.rgb = clamp(u.rgb * u.a, 0., 1.);\n"
+    "  return mix(d, u, s.a);\n"
+    "}\n";
+static const char cm4_func[] =
+    "lowp vec4 ngl_cm4(lowp vec4 s) {\n"
+    "  return clamp(s.r * color_matrix[0] + s.g * color_matrix[1] + s.b * color_matrix[2] + s.a * color_matrix[3]\n"
+    "    + color_matrix[4], 0., 1.);\n"
+    "}\n";
+
+static char *
+add_functions(char *src)
+{
+	bool vcm = strstr(src, "ngl_vcm(") != NULL, cm4 = strstr(src, "ngl_cm4(") != NULL;
+	if (!vcm && !cm4) {
+		return src;
+	}
+	for (size_t i = 0, l = strlen(src); i < l; i += 400) {
+		ngl_log("negronigl:  | %.400s", src + i);
+	}
+	if (strstr(src, "vec4 color;") == NULL) {
+		src = replace_all(src, "ngl_vcm(color * s0)", "ngl_vcm(s0)");
+	}
+	bool matrix = strstr(src, "color_matrix[5];") != NULL;
+	const char *at = strstr(src, "void main");
+	if (at == NULL) {
+		return src;
+	}
+	size_t pos = (size_t)(at - src);
+	src = insert_at(src, pos, vcm ? vcm_func : cm4_func);
+	if (!matrix) {
+		src = insert_at(src, pos, "uniform lowp vec4 color_matrix[5];\n");
+	}
+	if (vcm && strstr(src, "GL_EXT_shader_framebuffer_fetch") == NULL && ngl_fbfetch_native()) {
+		src = insert_at(src, after_version(src), "#extension GL_EXT_shader_framebuffer_fetch : require\n");
+	}
+	return src;
+}
+
+char *
+ngl_shader_rewrite(struct ngl_state *st, GLuint shader, char *src)
+{
+	uint8_t kind = 0;
+	src = add_functions(src);
+''')
