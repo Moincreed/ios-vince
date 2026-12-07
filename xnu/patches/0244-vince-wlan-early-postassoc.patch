@@ -1,0 +1,57 @@
+diff --git a/bsd/dev/vince_wlan.c b/bsd/dev/vince_wlan.c
+--- a/bsd/dev/vince_wlan.c
++++ b/bsd/dev/vince_wlan.c
+@@ -1417,9 +1417,9 @@ vui_loop(int stage)
+ 				 */
+ 				static int settle_alt;
+ 				settle_alt ^= 1;
+-				va_set_settle(settle_alt ? 150 : 0);
++				va_set_settle(settle_alt);
+ 				printf("VINCE UI: join failed; next join waits %d ms after the association answer\n",
+-				    settle_alt ? 150 : 0);
++				    settle_alt);
+ 				c = 8;
+ 			}
+ 		} else if (c == 4) {
+diff --git a/bsd/dev/vince_wlan_assoc.c b/bsd/dev/vince_wlan_assoc.c
+--- a/bsd/dev/vince_wlan_assoc.c
++++ b/bsd/dev/vince_wlan_assoc.c
+@@ -430,6 +430,22 @@ static int va_connect_inner(const struct vd_bss *ap, struct va_result *r)
+ 		return -1;
+ 	}
+ 
++	/*
++	 * A WPA2 access point sends EAPOL message 1 right after its association answer. When that reaches the firmware
++	 * before the post-association state, it crashes in SET_LINK_STATE (with 150 ms in between always, at once in about
++	 * 40% of the joins). Neither that state nor the BSS update needs the answer: both are set before asking.
++	 */
++	if (s_settle_ms == 0) {
++		if ((r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
++			r->step = 9;
++			return r->err;
++		}
++		if ((r->err = config_bss(ap, 1, self[0], r))) {
++			r->step = 10;
++			return r->err;
++		}
++	}
++
+ 	/* association */
+ 	n = build_assoc_req(f, ap);
+ 	ok = 0;
+@@ -458,13 +474,12 @@ static int va_connect_inner(const struct vd_bss *ap, struct va_result *r)
+ 	 * the two overlapped (seen 2026-10-24).
+ 	 */
+ 	r->t_assoc_resp_us = vd_now_us();
+-	vd_poll(s_settle_ms);
+ 	r->t_post_sent_us = vd_now_us();
+-	if ((r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
++	if (s_settle_ms != 0 && (r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
+ 		r->step = 9;
+ 		return r->err;
+ 	}
+-	if ((r->err = config_bss(ap, 1, self[0], r))) {
++	if (s_settle_ms != 0 && (r->err = config_bss(ap, 1, self[0], r))) {
+ 		r->step = 10;
+ 		return r->err;
+ 	}
