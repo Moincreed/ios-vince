@@ -1,0 +1,1270 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -126,6 +126,7 @@ bsd/dev/vince_wlan_net.c		standard
+ bsd/dev/vince_wlan_assoc.c		standard
+ bsd/dev/vince_wlan_crypto.c		standard
+ bsd/dev/vince_adreno.c			standard
++bsd/dev/vince_audio.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/vince_audio.c b/bsd/dev/vince_audio.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/vince_audio.c
+@@ -0,0 +1,1016 @@
++/*
++ * VINCE (Redmi 5 Plus, MSM8953) sound: the loudspeaker.
++ *
++ * The ADSP's firmware and the settings of the speaker amplifier (TI TAS2557) come from a blob that tools/mkaudio_blob.py
++ * makes out of the phone's own files; it lies in the unused part of userdata, AUD_BLOB_SECT sectors from its start. The
++ * kernel loads the ADSP through TrustZone (PAS id 1), talks APR to it over the SMD channel "apr_audio_svc", and plays
++ * 48 kHz stereo through ASM -> ADM -> AFE port 0x1016 (Quinary MI2S) to the amplifier, which BLSP1 QUP2 (I2C) sets up.
++ *
++ * /dev/negroni-audio: the interface of iOSPlus10's NegroniAudio.driver (the CoreAudio HAL plug-in): write() takes S16LE
++ * stereo frames and never blocks; ioctls set the volume and read the counters.
++ *
++ * Boot-arg vinceaudio: 0 off, 1 (default) on, 2 plays a test tone as well.
++ */
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/ioctl.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#include "vince_smd.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern int vince_mmc_part_read(const char *name, uint64_t rel, uint32_t n, void *dst);
++void vince_audio_start(void);
++
++#define AUD_BLOB_SECT   (21ull * 2097152ull)
++#define ADSP_PA         0x8d600000u
++#define ADSP_MAX        0x01200000u
++#define ADSP_PAS        1
++#define META_PA         0x47500000u     /* RAM between the Wi-Fi and the GPU buffers, which nothing else uses */
++#define PCM_PA          0x47510000u
++#define PERIOD          1024u           /* frames */
++#define NPERIOD         8u
++#define PCM_SIZE        (PERIOD * 4u * NPERIOD)
++#define QUEUED          4u              /* periods at the DSP */
++#define AFE_PORT        0x1016u
++#define AUD_RATE        48000u
++
++struct aud_hdr {
++	char magic[8];                  /* "VADSP01" */
++	uint32_t nchunks, span, mdt_sect, mdt_len, tas_sect, tas_len;
++	uint32_t tas_off[4];            /* offsets of the init, start, stop streams; [3] unused */
++	struct { uint32_t sect, len, dst, pad; } c[24];
++};
++
++struct aud_volume { uint32_t below, muted; };
++struct aud_stats { uint64_t in, dropped, played; uint32_t state, peak_in, peak_out, gain; };
++#define AUD_SET_VOLUME  _IOW('n', 1, struct aud_volume)
++#define AUD_GET_STATS   _IOR('n', 2, struct aud_stats)
++#define AUD_SET_ROUTE   _IOW('n', 3, uint32_t)
++
++static struct aud_hdr hdr;
++static uint8_t *tas;                    /* the amplifier's command streams */
++static vm_offset_t pcm;
++static int aud_mode = 1, aud_tone;
++
++static LCK_GRP_DECLARE(aud_grp, "vince_audio");
++static LCK_MTX_DECLARE(aud_lock, &aud_grp);
++#define RING            16384u          /* frames, power of two */
++static uint32_t ring[RING];
++static uint32_t ring_w, ring_r;         /* free running */
++static uint32_t vol_q16 = 65536;
++static struct aud_stats stats;
++
++/* ---- the amplifier: TAS2557 at 0x4c on BLSP1 QUP2 (the polled FIFO mode of vince_input.c's QUP3) ---- */
++
++#define TAS_ADDR        0x4cu
++#define QUP_CONFIG      0x000u
++#define QUP_STATE       0x004u
++#define QUP_IO_MODE     0x008u
++#define QUP_SW_RESET    0x00cu
++#define QUP_OPERATIONAL 0x018u
++#define QUP_ERROR_FLAGS 0x01cu
++#define QUP_HW_VERSION  0x030u
++#define QUP_MX_OUT_CNT  0x100u
++#define QUP_OUT_FIFO    0x110u
++#define QUP_MX_WR_CNT   0x150u
++#define QUP_MX_IN_CNT   0x200u
++#define QUP_MX_RD_CNT   0x208u
++#define QUP_IN_FIFO     0x218u
++#define QUP_CLK_CTL     0x400u
++#define QUP_I2C_STATUS  0x404u
++#define ST_RESET        0u
++#define ST_RUN          1u
++#define ST_PAUSE        3u
++#define ST_MASK         3u
++#define ST_VALID        (1u << 2)
++#define ST_MAST_GEN     (1u << 4)
++#define CFG_I2C         ((2u << 8) | 15u)
++#define I2C_ERR_MASK    0x38000fcu
++#define I2C_BUS_ACTIVE  (1u << 8)
++
++static vm_offset_t qup, qgcc, tlmm_lo, tlmm_hi;
++static uint32_t fifo_out, fifo_in;
++static int tas_book = -1, tas_page = -1;
++
++static uint32_t
++rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++gpio(unsigned pin, unsigned func, unsigned pull, unsigned drive, bool out, bool high)
++{
++	vm_offset_t a = pin < 16 ? tlmm_lo + pin * 0x1000u : tlmm_hi + (pin - 80) * 0x1000u;
++
++	if (out) {
++		wr(a + 4, (rd(a + 4) & ~2u) | (high ? 2u : 0u));
++	}
++	wr(a, (rd(a) & ~0x3ffu) | func << 2 | pull | drive << 6 | (out ? 0x200u : 0u));
++}
++
++static int
++qpoll(uint32_t want, uint32_t mask)
++{
++	for (int i = 0; i < 1000; i++) {
++		uint32_t s = rd(qup + QUP_STATE);
++		if ((s & ST_VALID) && (s & mask) == want) {
++			return 0;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++static int
++qstate(uint32_t st)
++{
++	if (qpoll(0, 0)) {
++		return -1;
++	}
++	wr(qup + QUP_STATE, st);
++	return qpoll(st, ST_MASK);
++}
++
++static int
++qerr(void)
++{
++	uint32_t be = rd(qup + QUP_I2C_STATUS) & I2C_ERR_MASK, qe = rd(qup + QUP_ERROR_FLAGS) & 0x7cu;
++
++	if (!be && !qe) {
++		return 0;
++	}
++	wr(qup + QUP_ERROR_FLAGS, qe);
++	wr(qup + QUP_I2C_STATUS, be);
++	wr(qup + QUP_STATE, ST_RESET);
++	return (be & (1u << 3)) ? -2 : -3;
++}
++
++static int
++qmsg(bool rx, uint8_t *d, uint32_t n)
++{
++	uint32_t addr8 = TAS_ADDR << 1 | (rx ? 1u : 0u), ntx = rx ? 2 : n + 1, got = 0;
++	int r;
++
++	if (!n || (rx ? n > fifo_in : ntx > fifo_out)) {
++		return -5;
++	}
++	wr(qup + QUP_SW_RESET, 1);
++	if (qpoll(ST_RESET, ST_MASK)) {
++		return -1;
++	}
++	wr(qup + QUP_CONFIG, CFG_I2C);
++	if (qpoll(ST_MAST_GEN, ST_MAST_GEN)) {
++		return -1;
++	}
++	wr(qup + QUP_MX_OUT_CNT, 0);
++	wr(qup + QUP_MX_WR_CNT, ntx);
++	if (rx) {
++		wr(qup + QUP_MX_IN_CNT, 0);
++		wr(qup + QUP_MX_RD_CNT, n);
++	}
++	wr(qup + QUP_CONFIG, CFG_I2C | (rx ? 0 : 1u << 7));
++	wr(qup + QUP_IO_MODE, 0xc000u);
++	if (qstate(ST_RUN)) {
++		return -1;
++	}
++	wr(qup + QUP_CLK_CTL, 0xe031cu);        /* 400 kHz */
++	if (qstate(ST_PAUSE)) {
++		return -1;
++	}
++	if (rx) {
++		wr(qup + QUP_OUT_FIFO, (0x400u | (n & 0xffu)) << 16 | 0x100u | addr8);
++	} else {
++		uint32_t val = 0x100u | addr8;
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t e = (i == n - 1 ? 0x300u : 0x200u) | d[i];
++			if (i & 1) {
++				val = e;
++				if (i == n - 1) {
++					wr(qup + QUP_OUT_FIFO, val);
++				}
++			} else {
++				wr(qup + QUP_OUT_FIFO, val | e << 16);
++			}
++		}
++	}
++	if (qstate(ST_RUN)) {
++		return -1;
++	}
++	for (int t = 0;; t++) {
++		if ((r = qerr())) {
++			return r;
++		}
++		uint32_t op = rd(qup + QUP_OPERATIONAL);
++		if (rx) {
++			while (got < n && (rd(qup + QUP_OPERATIONAL) & (1u << 5))) {
++				uint32_t v = rd(qup + QUP_IN_FIFO);
++				d[got++] = (uint8_t)v;
++				if (got < n) {
++					d[got++] = (uint8_t)(v >> 16);
++				}
++			}
++			if (got == n) {
++				break;
++			}
++		} else if (!(op & (1u << 4)) && (op & (1u << 10 | 1u << 8))) {
++			break;
++		}
++		if (t >= 10000) {
++			wr(qup + QUP_SW_RESET, 1);
++			return -4;
++		}
++		delay(5);
++	}
++	for (int t = 0; rd(qup + QUP_I2C_STATUS) & I2C_BUS_ACTIVE; t++) {
++		if (t >= 5000) {
++			return -4;
++		}
++		delay(2);
++	}
++	r = qerr();
++	wr(qup + QUP_OPERATIONAL, 1u << 8 | 1u << 9);
++	if (qstate(ST_RESET) && !r) {
++		r = -1;
++	}
++	return r;
++}
++
++static int
++tas_raw(uint8_t reg, uint8_t v)
++{
++	uint8_t d[2] = { reg, v };
++
++	return qmsg(false, d, 2);
++}
++
++static int
++tas_select(int book, int page)
++{
++	int r;
++
++	if (book != tas_book) {
++		tas_page = -1;
++		if ((r = tas_raw(0, 0)) || (r = tas_raw(127, (uint8_t)book))) {
++			tas_book = -1;
++			return r;
++		}
++		tas_book = book;
++		tas_page = 0;
++	}
++	if (page != tas_page) {
++		if ((r = tas_raw(0, (uint8_t)page))) {
++			tas_page = -1;
++			return r;
++		}
++		tas_page = page;
++	}
++	return 0;
++}
++
++static int
++tas_write(int book, int page, uint32_t reg, const uint8_t *p, uint32_t n)
++{
++	uint8_t d[40];
++	uint32_t max = MIN(fifo_out - 2, 36u) & ~3u;
++	int r = tas_select(book, page);
++
++	while (!r && n > 0) {
++		uint32_t k = MIN(n, max);
++		d[0] = (uint8_t)reg;
++		memcpy(d + 1, p, k);
++		r = qmsg(false, d, k + 1);
++		reg += k;
++		p += k;
++		n -= k;
++	}
++	return r;
++}
++
++static int
++tas_read(int book, int page, uint8_t reg)
++{
++	uint8_t v = 0;
++	int r = tas_select(book, page);
++
++	if (!r) {
++		r = qmsg(false, &reg, 1);
++	}
++	if (!r) {
++		r = qmsg(true, &v, 1);
++	}
++	return r ? r : v;
++}
++
++/* a command stream: op, book, page, reg, length (2 bytes), data. op 0 write, 1 wait (length) ms, 2 change the bits
++ * data[0] of a register to data[1], 255 end */
++static int
++tas_run(uint32_t which)
++{
++	uint32_t o = hdr.tas_off[which], cmds = 0;
++
++	while (o + 6 <= hdr.tas_len) {
++		const uint8_t *p = tas + o;
++		uint32_t n = p[4] | (uint32_t)p[5] << 8;
++		int r = 0;
++
++		if (p[0] == 255) {
++			return 0;
++		}
++		if (p[0] == 1) {
++			vince_smd_sleep(n);
++			o += 6;
++			cmds++;
++			continue;
++		}
++		if (o + 6 + n > hdr.tas_len) {
++			break;
++		}
++		if (p[0] == 0) {
++			r = tas_write(p[1], p[2], p[3], p + 6, n);
++			if (p[1] == 0 && p[2] == 0 && p[3] == 1) {      /* software reset */
++				tas_book = tas_page = -1;
++				vince_smd_sleep(2);
++			}
++		} else if (p[0] == 2 && n == 2) {
++			r = tas_read(p[1], p[2], p[3]);
++			if (r >= 0) {
++				uint8_t v = (uint8_t)((r & ~p[6]) | p[7]);
++				r = tas_write(p[1], p[2], p[3], &v, 1);
++			}
++		}
++		if (r < 0) {
++			printf("VINCE AUDIO: amplifier stream %u command %u (%u/%u/%u, %u bytes) failed %d\n", which, cmds,
++			    p[1], p[2], p[3], n, r);
++			return r;
++		}
++		o += 6 + n;
++		cmds++;
++	}
++	return -1;
++}
++
++static void
++tas_status(const char *what)
++{
++	tas_book = tas_page = -1;
++	printf("VINCE AUDIO: amplifier %s: power %#x flags %#x %#x, power control %#x %#x, safe guard %#x\n", what,
++	    tas_read(0, 0, 100), tas_read(0, 0, 104), tas_read(0, 0, 108), tas_read(0, 0, 4), tas_read(0, 0, 5),
++	    tas_read(0, 0, 37));
++}
++
++static int
++tas_init(void)
++{
++	static const uint8_t blk[4] = {4, 16, 32, 0};
++	int r;
++
++	gpio(6, 3, 0, 0, false, false);         /* blsp_i2c2 */
++	gpio(7, 3, 0, 0, false, false);
++	gpio(87, 0, 1, 0, false, false);        /* interrupt, not used */
++	gpio(86, 0, 0, 0, true, false);         /* reset */
++	vince_smd_sleep(5);
++	gpio(86, 0, 0, 0, true, true);
++	vince_smd_sleep(5);
++	if (rd(qgcc + 0x10) & 0x80000000u) {
++		wr(qgcc + 0x04, 0);             /* XO */
++		wr(qgcc + 0x00, rd(qgcc) | 1u);
++		for (int i = 0; i < 1000 && (rd(qgcc) & 1u); i++) {
++			delay(1);
++		}
++		wr(qgcc + 0x10, rd(qgcc + 0x10) | 1u);
++		for (int i = 0; i < 1000 && (rd(qgcc + 0x10) & 0x80000000u); i++) {
++			delay(1);
++		}
++	}
++	if (rd(qgcc + 0x10) & 0x80000000u) {
++		printf("VINCE AUDIO: QUP2 clock did not start (%#x %#x)\n", rd(qgcc), rd(qgcc + 0x10));
++		return -1;
++	}
++	wr(qup + QUP_SW_RESET, 1);
++	if (qpoll(ST_RESET, ST_MASK)) {
++		printf("VINCE AUDIO: QUP2 reset timeout (state %#x)\n", rd(qup + QUP_STATE));
++		return -1;
++	}
++	uint32_t io = rd(qup + QUP_IO_MODE);
++	fifo_out = blk[io & 3u] / 2u * (2u << ((io >> 2) & 7u));
++	fifo_in = blk[(io >> 5) & 3u] / 2u * (2u << ((io >> 7) & 7u));
++	printf("VINCE AUDIO: QUP2 hw %#x fifo in %u out %u\n", rd(qup + QUP_HW_VERSION), fifo_in, fifo_out);
++	if (fifo_out < 8 || !fifo_in) {
++		return -1;
++	}
++	tas_book = tas_page = -1;
++	uint64_t t0, t1;
++	clock_get_uptime(&t0);
++	r = tas_run(0);
++	clock_get_uptime(&t1);
++	absolutetime_to_nanoseconds(t1 - t0, &t1);
++	printf("VINCE AUDIO: amplifier set up: %d (%llu ms)\n", r, t1 / 1000000);
++	if (!r) {
++		tas_status("ready");
++	}
++	return r;
++}
++
++/* ---- the ADSP ---- */
++
++static struct vsmd_ch ch;
++
++static int
++adsp_boot(void)
++{
++	const uint32_t bufsz = 64 * 1024;
++	static uint8_t hb[512 * 2];
++	uint8_t *buf = NULL, *mdt = NULL;
++	uint64_t res = 0;
++	int64_t st;
++	int r = -1;
++
++	_Static_assert(sizeof(hdr) <= sizeof(hb), "header");
++	if (vince_mmc_part_read("userdata", AUD_BLOB_SECT, 2, hb)) {
++		printf("VINCE AUDIO: userdata unreadable\n");
++		return -1;
++	}
++	memcpy(&hdr, hb, sizeof(hdr));
++	if (memcmp(hdr.magic, "VADSP01", 8) != 0 || hdr.nchunks > 24 || hdr.span > ADSP_MAX || !hdr.mdt_len ||
++	    hdr.mdt_len > 0x10000 || !hdr.tas_len || hdr.tas_len > 0x20000) {
++		printf("VINCE AUDIO: no sound firmware on this phone\n");
++		return -1;
++	}
++	buf = kalloc_data(bufsz, Z_WAITOK);
++	mdt = kalloc_data((hdr.mdt_len + 511) & ~511u, Z_WAITOK);
++	tas = kalloc_data((hdr.tas_len + 511) & ~511u, Z_WAITOK);
++	if (!buf || !mdt || !tas ||
++	    vince_mmc_part_read("userdata", AUD_BLOB_SECT + hdr.mdt_sect, (hdr.mdt_len + 511) / 512, mdt) ||
++	    vince_mmc_part_read("userdata", AUD_BLOB_SECT + hdr.tas_sect, (hdr.tas_len + 511) / 512, tas)) {
++		printf("VINCE AUDIO: blob read failed\n");
++		goto out;
++	}
++	st = vince_smd_scm(2, 7, 1, ADSP_PAS, 0, 0, &res);
++	printf("VINCE AUDIO: ADSP load supported: status %lld result %llu\n", st, res);
++	(void)vince_smd_phys(ADSP_PA, NULL, hdr.span);
++	for (uint32_t i = 0; i < hdr.nchunks; i++) {
++		uint32_t sect = hdr.c[i].sect, left = hdr.c[i].len, dst = hdr.c[i].dst;
++
++		if (dst > hdr.span || left > hdr.span - dst) {
++			goto out;
++		}
++		while (left > 0) {
++			uint32_t n = MIN(left, bufsz);
++			if (vince_mmc_part_read("userdata", AUD_BLOB_SECT + sect, (n + 511) / 512, buf)) {
++				printf("VINCE AUDIO: segment %u read failed\n", i);
++				goto out;
++			}
++			(void)vince_smd_phys(ADSP_PA + dst, buf, n);
++			sect += n / 512;
++			dst += n;
++			left -= n;
++		}
++	}
++	(void)vince_smd_phys(META_PA, mdt, hdr.mdt_len);
++	st = vince_smd_scm(2, 1, 0x82, ADSP_PAS, META_PA, 0, &res);
++	printf("VINCE AUDIO: ADSP firmware in place, INIT_IMAGE status %lld result %llu\n", st, res);
++	if (st || res) {
++		goto out;
++	}
++	st = vince_smd_scm(2, 2, 3, ADSP_PAS, ADSP_PA, hdr.span, &res);
++	printf("VINCE AUDIO: MEM_SETUP status %lld result %llu\n", st, res);
++	if (st || res) {
++		goto out;
++	}
++	st = vince_smd_scm(2, 5, 1, ADSP_PAS, 0, 0, &res);
++	printf("VINCE AUDIO: AUTH_AND_RESET status %lld result %llu\n", st, res);
++	if (st || res) {
++		goto out;
++	}
++	for (int t = 0; t < 400; t++) {
++		if (vince_smd_find_edge("apr_audio_svc", 2, 1, 1u << 8, &ch) && vince_smd_open(&ch) == 0) {
++			printf("VINCE AUDIO: ADSP up, apr_audio_svc open after %d ms\n", t * 25);
++			r = 0;
++			goto out;
++		}
++		vince_smd_sleep(25);
++	}
++	printf("VINCE AUDIO: no apr_audio_svc channel within 10 s\n");
++	{
++		uint32_t sz = 0;
++		vm_offset_t why = vince_smd_item(423, &sz);
++		char t[96];
++		uint32_t k = 0;
++		for (; why && k < sizeof(t) - 1 && k < sz; k++) {
++			char cc = *(volatile char *)(why + k);
++			if (!cc) {
++				break;
++			}
++			t[k] = (cc >= 32 && cc < 127) ? cc : '.';
++		}
++		t[k] = 0;
++		printf("VINCE AUDIO: ADSP crash reason \"%s\"\n", t);
++	}
++out:
++	if (buf) {
++		kfree_data(buf, bufsz);
++	}
++	if (mdt) {
++		kfree_data(mdt, (hdr.mdt_len + 511) & ~511u);
++	}
++	return r;
++}
++
++/* ---- APR ---- */
++
++#define SVC_CORE        3
++#define SVC_AFE         4
++#define SVC_ASM         7
++#define SVC_ADM         8
++#define SESSION         1u
++#define ASM_PORT        (SESSION << 8 | 1u)
++
++struct apr_hdr {
++	uint16_t field, size;
++	uint8_t src_svc, src_dom;
++	uint16_t src_port;
++	uint8_t dst_svc, dst_dom;
++	uint16_t dst_port;
++	uint32_t token, op;
++};
++
++static uint32_t outstanding;            /* periods at the DSP */
++static uint8_t apr_rx[1024];
++
++static int
++apr_send(uint8_t svc, uint16_t sport, uint16_t dport, uint32_t token, uint32_t op, const void *data, uint32_t n)
++{
++	static uint8_t b[sizeof(struct apr_hdr) + 256];
++	struct apr_hdr h = { .field = 0x250, .size = (uint16_t)(sizeof(h) + n), .src_svc = svc, .src_dom = 5,
++		             .src_port = sport, .dst_svc = svc, .dst_dom = 4, .dst_port = dport, .token = token, .op = op };
++	int r;
++
++	if (n > 256) {
++		return -1;
++	}
++	memcpy(b, &h, sizeof(h));
++	if (n) {
++		memcpy(b + sizeof(h), data, n);
++	}
++	for (int t = 0; (r = vince_smd_send(&ch, b, (uint32_t)sizeof(h) + n)) == -2 && t < 100; t++) {
++		vince_smd_sleep(5);
++	}
++	return r;
++}
++
++/* one message within ms: its length (0 none); events are handled here */
++static int
++apr_recv(unsigned ms, struct apr_hdr *h)
++{
++	int n = vince_smd_recv(&ch, apr_rx, sizeof(apr_rx), ms);
++
++	if (n < (int)sizeof(*h)) {
++		return 0;
++	}
++	memset(h, 0, sizeof(*h));
++	memcpy(h, apr_rx, sizeof(*h));
++	if (h->op == 0x00010d99u) {             /* a period has been played */
++		if (outstanding) {
++			outstanding--;
++		}
++	}
++	return n;
++}
++
++/*
++ * A command and its answer: 0 or the DSP's status, -1 no answer. rsp: the opcode of a special answer (else the basic
++ * result), whose first two words go to out.
++ */
++static int
++apr_cmd(const char *name, uint8_t svc, uint16_t sport, uint16_t dport, uint32_t token, uint32_t op, const void *data,
++    uint32_t n, uint32_t rsp, uint32_t *out)
++{
++	struct apr_hdr h;
++	uint32_t w[2];
++	int r = apr_send(svc, sport, dport, token, op, data, n);
++
++	if (r) {
++		printf("VINCE AUDIO: %s not sent %d\n", name, r);
++		return -1;
++	}
++	for (int t = 0; t < 400; t++) {
++		int k = apr_recv(5, &h);
++		if (k <= 0) {
++			continue;
++		}
++		memset(w, 0, sizeof(w));
++		memcpy(w, apr_rx + sizeof(h), MIN((uint32_t)k - sizeof(h), sizeof(w)));
++		if (rsp && h.op == rsp) {
++			out[0] = w[0];
++			out[1] = w[1];
++			return 0;
++		}
++		if (h.op == 0x000110e8u) {
++			if (w[0] == op) {
++				if (w[1]) {
++					printf("VINCE AUDIO: %s: status %u\n", name, w[1]);
++				}
++				if (w[1] || !rsp) {
++					return (int)w[1];
++				}
++			}
++		} else if (h.op != 0x00010d99u && h.op != 0x000100beu) {
++			printf("VINCE AUDIO: message %#x (%d bytes, %#x %#x) while waiting for %s\n", h.op, k, w[0], w[1], name);
++		}
++	}
++	printf("VINCE AUDIO: %s: no answer\n", name);
++	return -1;
++}
++
++static int
++afe_clock(bool on)
++{
++	uint32_t p[4 + 3 + 5] = { 3 * 4 + 5 * 4, 0, 0, 0, 0x1028f, 0x10290, 5 * 4 + 0,
++		                  1, 0x10b, 1536000, 1 /* attributes 1, root 0 */, on };
++	int r = apr_cmd("clock", SVC_AFE, 0, 0, 0, 0x100f3, p, sizeof(p), 0, NULL);
++
++	if (r > 0) {                            /* the older way: AFE_PARAM_ID_LPAIF_CLK_CONFIG on the port */
++		uint32_t q[4 + 3 + 5] = { AFE_PORT | (3 * 4 + 5 * 4) << 16, 0, 0, 0, 0x1020c, 0x10238, 5 * 4,
++			                  1, on ? 1536000 : 0, 0, 1u, 1u };
++		r = apr_cmd("old clock", SVC_AFE, 0, 0, 0, 0x100ef, q, sizeof(q), 0, NULL);
++	}
++	return r;
++}
++
++static int
++afe_start(void)
++{
++	uint32_t p[4 + 3 + 5] = { AFE_PORT | (3 * 4 + 5 * 4) << 16, 0, 0, 0, 0x1020c, 0x1020d, 5 * 4,
++		                  1, 16 | 1u << 16, 1 | 1u << 16, AUD_RATE, 0 };
++	uint32_t port = AFE_PORT;
++	int r = apr_cmd("port setup", SVC_AFE, 0, 0, 0, 0x100ef, p, sizeof(p), 0, NULL);
++
++	return r ? r : apr_cmd("port start", SVC_AFE, 0, 0, 0, 0x100e5, &port, 4, 0, NULL);
++}
++
++static uint32_t copp, map_handle;
++static uint32_t next_period;
++
++static int
++asm_cmd(const char *name, uint32_t op, const void *d, uint32_t n)
++{
++	return apr_cmd(name, SVC_ASM, ASM_PORT, ASM_PORT, 0, op, d, n, 0, NULL);
++}
++
++/* 0 or the number of the step that failed */
++static int
++graph_start(void)
++{
++	static bool muxed;
++	static vm_offset_t mux;
++	uint32_t w[2];
++
++	outstanding = next_period = 0;
++	if (afe_clock(true)) {
++		return 1;
++	}
++	if (!muxed) {
++		mux = ml_io_map(0x0c052000u, 0x1000);
++		printf("VINCE AUDIO: LPASS pin mux %#x\n", rd(mux));
++		wr(mux, rd(mux) | 1u);
++		gpio(91, 1, 0, 3, false, false);
++		gpio(92, 1, 0, 3, false, false);
++		gpio(93, 1, 0, 3, false, false);
++		gpio(88, 1, 0, 3, false, false);
++		printf("VINCE AUDIO: LPASS pin mux %#x, pins %#x %#x %#x %#x\n", rd(mux), rd(tlmm_hi + 0x8000),
++		    rd(tlmm_hi + 0xb000), rd(tlmm_hi + 0xc000), rd(tlmm_hi + 0xd000));
++		muxed = true;
++	}
++	if (afe_start()) {
++		return 2;
++	}
++	uint32_t open[4] = { 0, 16u << 16, 0x10c68, 0x10da5 };
++	if (asm_cmd("stream open", 0x10db3, open, sizeof(open))) {
++		return 3;
++	}
++	uint32_t dev[7] = { 1u << 16, AFE_PORT, 0x10312, 2 | 16u << 16, AUD_RATE, 1 | 2 << 8, 0 };
++	if (apr_cmd("device open", SVC_ADM, AFE_PORT, AFE_PORT, 0, 0x10326, dev, sizeof(dev), 0x10329, w) || w[0]) {
++		return 4;
++	}
++	copp = w[1] & 0xffff;
++	uint32_t route[4] = { 0, 1, SESSION | 1u << 16, copp };
++	if (apr_cmd("routing", SVC_ADM, 0, 0, 0, 0x10325, route, sizeof(route), 0, NULL)) {
++		return 5;
++	}
++	uint32_t map[5] = { 3 | 1u << 16, 0, PCM_PA, 0, PCM_SIZE };
++	if (!map_handle) {
++		if (apr_cmd("memory map", SVC_ASM, 0, 0, SESSION << 8, 0x10d92, map, sizeof(map), 0x10d93, w)) {
++			return 6;
++		}
++		map_handle = w[0];
++	}
++	uint32_t fmt[6] = { 20, 2 | 16u << 16, AUD_RATE, 1, 1 | 2 << 8, 0 };
++	if (asm_cmd("format", 0x10d98, fmt, sizeof(fmt))) {
++		return 7;
++	}
++	uint32_t run[3] = { 0, 0, 0 };
++	if (asm_cmd("run", 0x10daa, run, sizeof(run))) {
++		return 8;
++	}
++	return 0;
++}
++
++static void
++graph_stop(void)
++{
++	uint32_t port = AFE_PORT;
++
++	(void)asm_cmd("pause", 0x10bd3, NULL, 0);
++	(void)asm_cmd("flush", 0x10bce, NULL, 0);
++	(void)asm_cmd("close", 0x10bcd, NULL, 0);
++	(void)apr_cmd("device close", SVC_ADM, AFE_PORT, (uint16_t)copp, 0, 0x10327, NULL, 0, 0, NULL);
++	(void)apr_cmd("port stop", SVC_AFE, 0, 0, 0, 0x100e6, &port, 4, 0, NULL);
++	(void)afe_clock(false);
++	outstanding = 0;
++}
++
++/* ---- the sample ring ---- */
++
++static int32_t
++tone(uint32_t i)                        /* a triangle wave, 440 Hz, -20 dB */
++{
++	uint32_t x = i % 109u;
++	int32_t v = x < 55 ? (int32_t)x : (int32_t)(109 - x);
++
++	return (v - 27) * 120;
++}
++
++/* the next period to the DSP; true if it holds sound */
++static bool
++put_period(void)
++{
++	volatile uint32_t *d = (volatile uint32_t *)(pcm + next_period * PERIOD * 4u);
++	static uint32_t tmp[PERIOD], tone_pos;
++	uint32_t n, g, peak = 0;
++
++	memset(tmp, 0, sizeof(tmp));
++	lck_mtx_lock(&aud_lock);
++	n = MIN(ring_w - ring_r, PERIOD);
++	for (uint32_t i = 0; i < n; i++) {
++		tmp[i] = ring[(ring_r + i) & (RING - 1)];
++	}
++	ring_r += n;
++	g = vol_q16;
++	stats.played += n;
++	lck_mtx_unlock(&aud_lock);
++	for (uint32_t i = 0; i < PERIOD; i++) {
++		/* one speaker: both channels get (left + right) / 2 */
++		int32_t m = ((int32_t)(int16_t)tmp[i] + (int32_t)(int16_t)(tmp[i] >> 16)) / 2;
++		m = (int32_t)(((int64_t)m * g) >> 16);
++		if (aud_tone > 0) {
++			m = tone(tone_pos++);
++			aud_tone--;
++		}
++		uint32_t a = (uint32_t)(m < 0 ? -m : m);
++		if (a > peak) {
++			peak = a;
++		}
++		d[i] = ((uint32_t)m & 0xffffu) | (uint32_t)m << 16;
++	}
++	if (peak > stats.peak_out) {
++		stats.peak_out = peak;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t w[8] = { PCM_PA + next_period * PERIOD * 4u, 0, map_handle, PERIOD * 4u, next_period, 0, 0, 0 };
++	if (apr_send(SVC_ASM, ASM_PORT, ASM_PORT, next_period, 0x10dab, w, sizeof(w)) == 0) {
++		outstanding++;
++		next_period = (next_period + 1) % NPERIOD;
++	}
++	return peak > 2;
++}
++
++static void
++aud_thread(void *arg, wait_result_t wres)
++{
++#pragma unused(arg, wres)
++	int fails = 0;
++	uint32_t w[2] = { 0, 0 };
++
++	vince_smd_sleep(20000);                 /* after Wi-Fi's firmware and the home screen */
++	tlmm_lo = ml_io_map(0x01000000u, 0x10000);
++	tlmm_hi = ml_io_map(0x01050000u, 0x10000);
++	qgcc = ml_io_map(0x01803000u, 0x1000);
++	qup = ml_io_map(0x078b6000u, 0x1000);
++	pcm = ml_io_map(PCM_PA, PCM_SIZE);
++	if (!vince_smd_map() || !tlmm_lo || !tlmm_hi || !qgcc || !qup || !pcm) {
++		printf("VINCE AUDIO: mapping failed\n");
++		goto out;
++	}
++	if (adsp_boot()) {
++		goto out;
++	}
++	for (int i = 0; i < 20; i++) {
++		if (apr_cmd("state", SVC_CORE, 0, 0, 0, 0x1290c, NULL, 0, 0x1290d, w) == 0 && w[0]) {
++			break;
++		}
++		vince_smd_sleep(100);
++	}
++	printf("VINCE AUDIO: DSP services %s\n", w[0] ? "ready" : "not ready");
++	for (int i = 0; tas_init() != 0; i++) {
++		if (i == 3) {
++			goto out;
++		}
++		vince_smd_sleep(500);
++	}
++	stats.state = 1;
++	if (aud_mode == 2) {
++		aud_tone = (int)AUD_RATE * 3;
++	}
++	while (fails < 5) {
++		struct apr_hdr h;
++		int quiet = 0, r;
++		unsigned stall = 0;
++		uint64_t periods = 0;
++
++		if (!aud_tone && ring_w == ring_r) {
++			vince_smd_sleep(10);
++			continue;
++		}
++		if ((r = graph_start()) != 0 || (r = tas_run(1) ? 9 : 0) != 0) {
++			printf("VINCE AUDIO: start failed at step %d\n", r);
++			fails++;
++			graph_stop();
++			vince_smd_sleep(2000);
++			continue;
++		}
++		stats.state = 2;
++		printf("VINCE AUDIO: playing (device %u, memory %#x)\n", copp, map_handle);
++		while (quiet < (int)(AUD_RATE * 4 / PERIOD) && stall < 400) {
++			while (outstanding < QUEUED) {
++				uint32_t before = outstanding;
++				quiet = put_period() ? 0 : quiet + 1;
++				if (outstanding == before) {
++					break;
++				}
++				if (++periods == 40) {
++					tas_status("playing");
++				}
++			}
++			stall = apr_recv(5, &h) > 0 ? 0 : stall + 1;
++		}
++		printf("VINCE AUDIO: %s after %llu periods\n", stall >= 400 ? "DSP stalled" : "silent, stopped", periods);
++		if (periods > 40) {
++			fails = 0;
++		}
++		if (stall >= 400) {
++			fails++;
++		}
++		(void)tas_run(2);
++		graph_stop();
++		stats.state = 1;
++	}
++out:
++	stats.state = 3;
++	printf("VINCE AUDIO: no sound\n");
++	thread_terminate(current_thread());
++}
++
++/* ---- /dev/negroni-audio ---- */
++
++static int
++aud_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	static int n;
++
++	if (n++ < 10) {
++		char nm[32] = "";
++		proc_selfname(nm, sizeof(nm));
++		printf("VINCE AUDIO: opened by %s\n", nm);
++	}
++	return 0;
++}
++
++static int
++aud_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++aud_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint32_t chunk[128];
++
++	if (stats.state != 1 && stats.state != 2) {
++		return ENODEV;
++	}
++	while (uio_resid(uio) >= 4) {
++		uint32_t n = (uint32_t)MIN((uint64_t)uio_resid(uio), sizeof(chunk)) / 4u;
++		int err = uiomove((caddr_t)chunk, (int)(n * 4), uio);
++		if (err) {
++			return err;
++		}
++		lck_mtx_lock(&aud_lock);
++		stats.in += n;
++		if (ring_w - ring_r > PERIOD * 8) {     /* the writer's clock runs ahead: skip what is too old */
++			uint32_t skip = ring_w - ring_r - PERIOD * 2;
++			stats.dropped += skip;
++			ring_r += skip;
++		}
++		bool any = ring_w != ring_r || stats.state == 2;
++		for (uint32_t i = 0; i < n; i++) {
++			if (!any && chunk[i] == 0) {
++				continue;               /* leading silence does not start the speaker */
++			}
++			any = true;
++			ring[ring_w++ & (RING - 1)] = chunk[i];
++		}
++		lck_mtx_unlock(&aud_lock);
++	}
++	return 0;
++}
++
++static int
++aud_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case AUD_SET_VOLUME: {
++		struct aud_volume *v = (struct aud_volume *)(void *)data;
++		uint64_t g = 65536ull << 16;
++
++		for (uint32_t i = 0; i < v->below && i < 800; i++) {
++			g = g / 65536 * 64600;          /* -1/8 dB */
++		}
++		vol_q16 = v->muted ? 0 : (uint32_t)(g >> 16);
++		return 0;
++	}
++	case AUD_GET_STATS:
++		lck_mtx_lock(&aud_lock);
++		stats.gain = 32768;
++		memcpy(data, &stats, sizeof(stats));
++		stats.peak_in = stats.peak_out = 0;
++		lck_mtx_unlock(&aud_lock);
++		return 0;
++	case AUD_SET_ROUTE:
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw aud_cdevsw = {
++	.d_open       = aud_open,
++	.d_close      = aud_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = aud_write,
++	.d_ioctl      = aud_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++void
++vince_audio_start(void)
++{
++	thread_t th;
++	int major;
++
++	(void)PE_parse_boot_argn("vinceaudio", &aud_mode, sizeof(aud_mode));
++	if (!aud_mode) {
++		return;
++	}
++	major = cdevsw_add(-1, &aud_cdevsw);
++	if (major < 0 || !devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "negroni-audio")) {
++		printf("VINCE AUDIO: no device node\n");
++		return;
++	}
++	if (kernel_thread_start(aud_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/bsd/dev/vince_smd.c b/bsd/dev/vince_smd.c
+--- a/bsd/dev/vince_smd.c
++++ b/bsd/dev/vince_smd.c
+@@ -34,6 +34,7 @@ extern kern_return_t thread_terminate(thread_t);
+ void vince_smd_start(void);
+ extern void vince_wlan_start(void);
+ extern void vince_bt_start(void);
++extern void vince_audio_start(void);
+ 
+ #define SMEM_PA         0x86300000u
+ #define SMEM_SIZE       0x00100000u
+@@ -116,10 +117,10 @@ wr32(vm_offset_t a, uint32_t v)
+ }
+ 
+ static void
+-kick(void)
++kick(const struct vsmd_ch *c)
+ {
+ 	__asm__ volatile("dsb osh" ::: "memory");
+-	wr32(apcs + APCS_IPC, APCS_IPC_WCNSS);
++	wr32(apcs + APCS_IPC, c->ipc);
+ }
+ 
+ void
+@@ -197,18 +198,70 @@ part_get(uint32_t po, uint32_t ps, uint32_t cl, uint32_t item, uint32_t *sz)
+ 
+ static const struct { uint32_t alloc, info, fifo; } vtbls[2] = { { 13, 14, 338 }, { 266, 138, 202 } };
+ 
+-/* find the channel called name on the Pronto edge; false if Pronto has not created it (yet) */
++/*
++ * Mapped address of a global SMEM item: the global partition first (both hosts 0xfffe), then the legacy item table
++ * in the SMEM header (shim smem.c smem_get). 0 if absent. The RPM message RAM aux region is not handled.
++ */
++vm_offset_t
++vince_smd_item(uint32_t item, uint32_t *size)
++{
++	uint32_t po, ps, cl, sz = 0, o;
++
++	*size = 0;
++	if (!smem) {
++		return 0;
++	}
++	if (smem_partition(0, &po, &ps, &cl, true)) {
++		o = part_get(po, ps, cl, item, &sz);
++		if (o) {
++			*size = sz;
++			return smem + o;
++		}
++	}
++	if (item < 512) {
++		uint32_t tb = 0xD0u + item * 16;
++
++		if (srd32(tb) == 1) {
++			uint32_t off = srd32(tb + 4), isz = srd32(tb + 8), aux = srd32(tb + 12) & ~3u;
++
++			if ((aux == 0 || aux == SMEM_PA) && off <= SMEM_SIZE && isz <= SMEM_SIZE - off) {
++				*size = isz;
++				return smem + off;
++			}
++		}
++	}
++	return 0;
++}
++
++/* item of the partition at po (if any), else the global item */
++static uint32_t
++edge_item(uint32_t po, uint32_t ps, uint32_t cl, uint32_t item, uint32_t *sz)
++{
++	uint32_t o = po ? part_get(po, ps, cl, item, sz) : 0;
++
++	if (!o) {
++		vm_offset_t a = vince_smd_item(item, sz);
++		o = a ? (uint32_t)(a - smem) : 0;
++	}
++	return o;
++}
++
++/* find the channel called name on an edge; false if the other side has not created it (yet) */
+ bool
+-vince_smd_find(const char *name, struct vsmd_ch *c)
++vince_smd_find_edge(const char *name, uint32_t host, uint32_t edge, uint32_t ipc, struct vsmd_ch *c)
+ {
+-	uint32_t po, ps, cl;
++	uint32_t po = 0, ps = 0, cl = 0;
+ 
+ 	c->open = false;
+-	if (!smem_partition(PRONTO_HOST, &po, &ps, &cl, false)) {
+-		return false;
++	c->ipc = ipc;
++	if (!smem_partition(host, &po, &ps, &cl, false)) {
++		po = 0;
++		if (edge == PRONTO_EDGE) {
++			return false;
++		}
+ 	}
+ 	for (int t = 0; t < 2; t++) {
+-		uint32_t tsz = 0, tbl = part_get(po, ps, cl, vtbls[t].alloc, &tsz);
++		uint32_t tsz = 0, tbl = edge_item(po, ps, cl, vtbls[t].alloc, &tsz);
+ 		if (!tbl) {
+ 			continue;
+ 		}
+@@ -224,12 +277,12 @@ vince_smd_find(const char *name, struct vsmd_ch *c)
+ 			}
+ 			nm[20] = 0;
+ 			uint32_t cid = srd32(e + 20), flags = srd32(e + 24), ref = srd32(e + 28);
+-			if (!nm[0] || !ref || (flags & 0xff) != PRONTO_EDGE || strncmp(nm, name, 20) != 0) {
++			if (!nm[0] || !ref || (flags & 0xff) != edge || strncmp(nm, name, 20) != 0) {
+ 				continue;
+ 			}
+ 			uint32_t isz = 0, fsz = 0;
+-			uint32_t io = part_get(po, ps, cl, vtbls[t].info + cid, &isz);
+-			uint32_t fo = part_get(po, ps, cl, vtbls[t].fifo + cid, &fsz);
++			uint32_t io = edge_item(po, ps, cl, vtbls[t].info + cid, &isz);
++			uint32_t fo = edge_item(po, ps, cl, vtbls[t].fifo + cid, &fsz);
+ 			if (!io || !fo || isz != 40 || fsz < 0x100 || (fsz & (fsz - 1)) || fo + fsz > SMEM_SIZE) {
+ 				return false;
+ 			}
+@@ -242,39 +295,10 @@ vince_smd_find(const char *name, struct vsmd_ch *c)
+ 	return false;
+ }
+ 
+-/*
+- * Mapped address of a global SMEM item: the global partition first (both hosts 0xfffe), then the legacy item table
+- * in the SMEM header (shim smem.c smem_get). 0 if absent. The RPM message RAM aux region is not handled.
+- */
+-vm_offset_t
+-vince_smd_item(uint32_t item, uint32_t *size)
++bool
++vince_smd_find(const char *name, struct vsmd_ch *c)
+ {
+-	uint32_t po, ps, cl, sz = 0, o;
+-
+-	*size = 0;
+-	if (!smem) {
+-		return 0;
+-	}
+-	if (smem_partition(0, &po, &ps, &cl, true)) {
+-		o = part_get(po, ps, cl, item, &sz);
+-		if (o) {
+-			*size = sz;
+-			return smem + o;
+-		}
+-	}
+-	if (item < 512) {
+-		uint32_t tb = 0xD0u + item * 16;
+-
+-		if (srd32(tb) == 1) {
+-			uint32_t off = srd32(tb + 4), isz = srd32(tb + 8), aux = srd32(tb + 12) & ~3u;
+-
+-			if ((aux == 0 || aux == SMEM_PA) && off <= SMEM_SIZE && isz <= SMEM_SIZE - off) {
+-				*size = isz;
+-				return smem + off;
+-			}
+-		}
+-	}
+-	return 0;
++	return vince_smd_find_edge(name, PRONTO_HOST, PRONTO_EDGE, APCS_IPC_WCNSS, c);
+ }
+ 
+ /* ---- the channel ---- */
+@@ -289,7 +313,7 @@ vs_set_state(struct vsmd_ch *c, uint32_t st)
+ 	wr8(c->info + I_FCD, open);
+ 	wr32(c->info + I_STATE, st);
+ 	wr8(c->info + I_FSTATE, 1);
+-	kick();
++	kick(c);
+ }
+ 
+ static bool
+@@ -354,7 +378,7 @@ vince_smd_send(struct vsmd_ch *c, const void *data, uint32_t len)
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	wr32(c->info + I_HEAD, head);
+ 	wr8(c->info + I_FHEAD, 1);
+-	kick();
++	kick(c);
+ 	return 0;
+ }
+ 
+@@ -389,7 +413,7 @@ vince_smd_recv(struct vsmd_ch *c, void *buf, uint32_t max, unsigned ms)
+ 				wr8(c->info + I_HALF + I_FHEAD, 0);
+ 				wr8(c->info + I_HALF + I_FTAIL, 1);
+ 				if (!rd8(c->info + I_HALF + I_FBLOCK)) {
+-					kick();
++					kick(c);
+ 				}
+ 				return (int)len;
+ 			}
+@@ -719,6 +743,18 @@ vp_phys(uint32_t pa, const uint8_t *src, uint32_t len)
+ 	return 0;
+ }
+ 
++int64_t
++vince_smd_scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res)
++{
++	return vp_scm(svc, cmd, arginfo, a0, a1, a2, res);
++}
++
++int
++vince_smd_phys(uint32_t pa, const uint8_t *src, uint32_t len)
++{
++	return vp_phys(pa, src, len);
++}
++
+ /* WCNSS_CTRL (wcnss_ctrl.c / downstream wcnss_wlan.c): { u32 type, u32 len } headers */
+ #define WC_VERSION_REQ  0x01000000u
+ #define WC_VERSION_RSP  0x01000001u
+@@ -1512,5 +1548,6 @@ vince_smd_start(void)
+ 	}
+ 	vince_wlan_start();
+ 	vince_bt_start();
++	vince_audio_start();
+ }
+ #endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/bsd/dev/vince_smd.h b/bsd/dev/vince_smd.h
+--- a/bsd/dev/vince_smd.h
++++ b/bsd/dev/vince_smd.h
+@@ -12,6 +12,7 @@ struct vsmd_ch {
+ 	vm_offset_t info, fifo;         /* mapped addresses */
+ 	uint32_t half;
+ 	bool open;
++	uint32_t ipc;                   /* APCS doorbell bit of the other side, set by the find calls */
+ };
+ 
+ bool vince_smd_map(void);                                       /* SMEM and APCS mapped (once); false on failure */
+@@ -19,8 +20,13 @@ void vince_smd_sleep(unsigned ms);
+ void vince_smd_kick(uint32_t bit);                              /* APCS IPC doorbell bit (17 = WCNSS SMD, 19 = WCNSS SMSM) */
+ vm_offset_t vince_smd_item(uint32_t item, uint32_t *size);      /* mapped address of a global SMEM item, 0 if absent */
+ bool vince_smd_find(const char *name, struct vsmd_ch *c);       /* false if Pronto has not created it (yet) */
++/* the same for another processor: its SMEM host, SMD edge and doorbell bit */
++bool vince_smd_find_edge(const char *name, uint32_t host, uint32_t edge, uint32_t ipc, struct vsmd_ch *c);
+ int vince_smd_open(struct vsmd_ch *c);                          /* 0 ok, <0 step that timed out */
+ int vince_smd_send(struct vsmd_ch *c, const void *data, uint32_t len);
+ int vince_smd_recv(struct vsmd_ch *c, void *buf, uint32_t max, unsigned ms);   /* length, 0 = none within ms, <0 bad header */
++/* TrustZone call (status; x1 in *res) and physical copy (src NULL: zeros), for vince_audio.c */
++int64_t vince_smd_scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res);
++int vince_smd_phys(uint32_t pa, const uint8_t *src, uint32_t len);
+ #endif
+ #endif /* _VINCE_SMD_H_ */
