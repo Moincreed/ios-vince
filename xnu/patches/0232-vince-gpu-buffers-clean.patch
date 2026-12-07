@@ -1,0 +1,94 @@
+diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -856,16 +856,39 @@ vince_gpu_ready(void)
+ 	return gpu_ready;
+ }
+ 
+-/* A hang: what the registers say, and no more work for the GPU until the next boot. */
++/* A hang: what the registers say, then a GPU reset, as in a5xx_recover(). After 5 hangs the GPU stays off. */
+ void
+ vince_gpu_lost(const char *who, uint32_t fence)
+ {
++	static uint32_t hangs;
++
+ 	if (gpu_ready) {
++		bool ok = false;
++
+ 		gpu_ready = false;
+ 		printf("adreno: GPU HANG (%s waits for %u, done %u, last %u): RPTR=%u WPTR=%u RBBM_STATUS=%#x INT0=%#x "
+ 		    "HW_FAULT=%#x CP_INT=%#x PROTECT=%#x\n", who, fence, gmem_r32(GPU_SCRATCH_OFF + 0x20), gpu_fence,
+ 		    gr(A5_CP_RB_RPTR), rb_wptr, gr(A5_RBBM_STATUS), gr(A5_RBBM_INT_0_STATUS), gr(A5_CP_HW_FAULT),
+ 		    gr(A5_CP_INTERRUPT_STATUS), gr(A5_CP_PROTECT_STATUS));
++		/* CP_IB1_BASE, BASE_HI, BUFSZ, then the same for IB2 */
++		printf("adreno: IB1 %#x left %u, IB2 %#x left %u\n", gr(0xb1f), gr(0xb21), gr(0xb22), gr(0xb24));
++		if (++hangs <= 5) {
++			gw(0x43 /* RBBM_SW_RESET_CMD */, 1);
++			(void)gr(0x43);
++			delay(1000);
++			gw(0x43, 0);
++			delay(1000);
++			ok = step7_hw_init() && step8_ucode_ring() && step9_me_init();
++			if (ok) {
++				/* the zap shader survives a reset on the Adreno 506 */
++				rb_emit(pkt7(CP_SET_SECURE_MODE, 1));
++				rb_emit(0);
++				ok = rb_flush("CP_SET_SECURE_MODE");
++			}
++			gmem_w32(GPU_SCRATCH_OFF + 0x20, gpu_fence);
++			gpu_ready = ok;
++		}
++		printf("adreno: GPU reset after hang %u: %s\n", hangs, ok ? "ok" : "no, the GPU stays off");
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -176,7 +176,11 @@ gpuWaitUser(uint32_t fence, int64_t patienceMs)
+ 		char name[24] = "";
+ 
+ 		proc_selfname(name, sizeof(name));
+-		vince_gpu_lost(name, fence);
++		IOLockLock(gGPULock);
++		if (!vince_gpu_done(fence)) {
++			vince_gpu_lost(name, fence);
++		}
++		IOLockUnlock(gGPULock);
+ 		proc_signal(proc_selfpid(), 9 /* SIGKILL */);
+ 	}
+ 	return false;
+@@ -421,6 +425,24 @@ VinceGPUUserClient::gemNew(struct msm_gem_new *request)
+ 	}
+ 	b->size = size;
+ 	b->flags = request->flags;
++	/*
++	 * The pages can still have dirty lines in the CPU's caches from their last owner; written back later, over what the
++	 * write-combined mappings put there, they would feed the GPU garbage.
++	 */
++	gpuFlush(b->kernel, size);
++	bzero(b->kernel, size);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	gpuFlush(b->kernel, size);
++	{
++		static uint32_t told;
++
++		if (told < 48) {
++			told++;
++			printf("VinceGPU: buffer %u at 0x%llx, 0x%llx bytes%s\n", request->handle, b->address, size,
++			    kvtophys((vm_offset_t)b->kernel) == b->address &&
++			    kvtophys((vm_offset_t)b->kernel + size - 1) == b->address + size - 1 ? "" : " (NOT in one piece)");
++		}
++	}
+ 	IOLockUnlock(gGPULock);
+ 
+ 	return kIOReturnSuccess;
+@@ -595,7 +617,7 @@ VinceGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMe
+ 	if (b != NULL && b->memory != NULL) {
+ 		b->memory->retain();
+ 		*memory = b->memory;
+-		*options = 0;
++		*options = b->surface != NULL ? 0 : kIOMapWriteCombineCache;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
