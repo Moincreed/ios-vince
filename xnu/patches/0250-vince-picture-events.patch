@@ -1,0 +1,106 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,6 +53,26 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ extern "C" void vince_display_power(int on);
+ 
++/* What happens to the two pictures, the last 48 events: swaps, flips and GPU jobs. In the console, now and then. */
++uint32_t vince_fb_job;
++static struct {
++	uint32_t ms, what, id, more;
++} vince_fb_events[48];
++static uint32_t vince_fb_event_count;
++
++static void
++vince_fb_event(uint32_t what, uint32_t id, uint32_t more)
++{
++	uint64_t ns;
++	uint32_t i = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&vince_fb_event_count) % 48;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	vince_fb_events[i].ms = (uint32_t)(ns / 100000);
++	vince_fb_events[i].what = what;
++	vince_fb_events[i].id = id;
++	vince_fb_events[i].more = more;
++}
++
+ /* what a swap shows is in use until the next is on the screen, as IOSurfaceIsInUse() sees it (SweetSurface.cpp) */
+ static void
+ vince_surface_use(SweetSurface *s, SInt32 delta)
+@@ -461,6 +481,15 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				    wns / 1000000);
+ 				IOLog("SWEET FB: the last swaps: %u %u %u %u %u %u %u %u\n", fb->fIds[0], fb->fIds[1], fb->fIds[2],
+ 				    fb->fIds[3], fb->fIds[4], fb->fIds[5], fb->fIds[6], fb->fIds[7]);
++				static uint32_t told;
++				if (fb->fStatUnderruns > 30 && told < 6) {
++					told++;
++					for (uint32_t e = 0, n = vince_fb_event_count; e < 48; e++) {
++						uint32_t x = (n + e) % 48;
++						IOLog("SWEET FB: event %u.%u %c %u 0x%x\n", vince_fb_events[x].ms / 10, vince_fb_events[x].ms % 10,
++						    (char)vince_fb_events[x].what, vince_fb_events[x].id, vince_fb_events[x].more);
++					}
++				}
+ 			}
+ 			fb->fStatTime = now;
+ 			fb->fStatSwaps = fb->fStatFlips = fb->fStatLate = fb->fStatUnderruns = 0;
+@@ -567,6 +596,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		if ((get32(rec, 0x104) & (1u << layer)) && id != 0) {
+ 			use = sweet_surface_copy(id);
+ 			fIds[fIdCount++ % 8] = id;
++			vince_fb_event('S', id, (uint32_t)vince_gpu_submits);
+ 		}
+ 	}
+ #endif
+@@ -725,6 +755,7 @@ AppleCLCD::flipThread(void *arg, __unused wait_result_t w)
+ 			fb->fUseQueued = NULL;
+ 		}
+ 		fb->fSwapQueued = false;
++		vince_fb_event('F', fb->fUseShown != NULL ? fb->fUseShown->id : 0, 0);
+ 		IOLockWakeup(fb->fLock, &fb->fSwapQueued, false);
+ 	}
+ }
+@@ -738,6 +769,7 @@ vince_fb_wait_hidden(SweetSurface *s)
+ 	if (fb == NULL || s->scanPhys == 0) {
+ 		return;
+ 	}
++	vince_fb_event(s == fb->fShown[0] ? 'G' : 'g', s->id, vince_fb_job);
+ 	if (!fb->fSwapQueued) {
+ 		if (s == fb->fShown[0] && fb->fMdpOn) {
+ 			fb->fStatUnderruns++;           /* it is seen being drawn */
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -90,6 +90,12 @@ vince_rtc_setup(void)
+ 			IODelay(500);
+ 		}
+ 		IOLog("VINCE RTC: %u s, stored offset read %d: %u, build %ld\n", sec, e, off, build);
++		if (e == 0 && off == 0) {
++			off = 1796504583u;      /* the boot loader clears it: this phone's, good while its battery lasts */
++			if ((long)off + sec > build + 60 * 86400L) {
++				off = 0;
++			}
++		}
+ 		if (e == 0 && (long)off + sec >= build - 86400 && (long)off + sec < build + 315360000L) {
+ 			vince_rtc_offset = off;
+ 			IOLog("VINCE RTC: stored offset %u, clock %ld\n", off, (long)off + sec);
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -754,6 +754,8 @@ VinceGPUUserClient::gemInfo(struct msm_gem_info *request)
+ 	return ret;
+ }
+ 
++extern uint32_t vince_fb_job;
++
+ IOReturn
+ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ {
+@@ -801,6 +803,7 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 			uint32_t seed = *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
+ 
+ 			if (bos[i].flags & GPU_SUBMIT_BO_WRITE) {
++				vince_fb_job = words[0] | count << 24;
+ 				vince_fb_wait_hidden(b->surface);
+ 			}
+ 			if (!b->surface->gpuClean || b->surface->gpuSeed != seed) {

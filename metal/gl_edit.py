@@ -260,3 +260,5 @@ sub(N + 'view.c', '''		glFlush();
 		glFlush();
 		ngl_jobs_wait();
 ''')
+# Draws in the order they were made. Mesa's reordering crashed backboardd (a job used after it was gone), above all with videos.
+sub(N + 'negronigl.c', 'setenv("FD_MESA_DEBUG", "sysmem", 0);', 'setenv("FD_MESA_DEBUG", "sysmem,inorder", 0);')
