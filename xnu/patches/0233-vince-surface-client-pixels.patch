@@ -27,7 +27,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  	SweetSurface *s = sweet_surface_alloc();
  	if (s == NULL) {
  		props->release();
-@@ -745,6 +750,30 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -745,6 +750,29 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			ret = kIOReturnNoMemory;
  		} else {
  			bzero(mem->getBytesNoCopy(), s->allocSize);
@@ -50,15 +50,14 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
 +				static uint32_t logged;
 +				if (logged < 8) {
 +					logged++;
-+					IOLog("SWEET SURF: client pixels 0x%llx, %u bytes: %d
-+",
++					IOLog("SWEET SURF: client pixels 0x%llx, %u bytes: %d\n",
 +					    (uint64_t)clientAddress, clientSize, err);
 +				}
 +			}
  			s->memory = mem;
  			s->mapCache = kIOMapDefaultCache;
  			if (!sweet_surface_publish(s)) {
-@@ -766,6 +795,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -766,6 +794,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  		return ret;
  	}
  	ret = returnSurface(s, args);   /* takes the creator's user count */
@@ -74,7 +73,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  	s->release();
  	return ret;
  }
-@@ -821,6 +859,12 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -821,6 +858,12 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		sweet_surf_log_once("sel", selector);
  		return kIOReturnSuccess;
  	}
@@ -87,7 +86,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
  	default:
  		/* Values, notifications, ownership, timestamps...: accept and ignore. */
  		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
-@@ -870,14 +914,38 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+@@ -870,14 +913,38 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
  	return s;
  }
  
