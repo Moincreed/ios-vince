@@ -47,7 +47,8 @@ sub(N + 'log.c', '''		log_fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NOC
 		if (log_fd < 0) log_fd = fd;
 		else close(fd);
 ''')
-sub(N + 'eagl.c', 'ngl_env_on("NEGRONIGL_GLERR", false)', 'ngl_env_on("NEGRONIGL_GLERR", true)')
+# The kernel waits for the GPU where that is needed (the display, the lock of a surface; xnu/patches 0245): no glFinish.
+sub(N + 'view.c', 'if (!ngl_drm_kernel_waits_for_gpu()) {', 'if (0) {')
 # The first picture uploads, and any that fail, in the log.
 sub(N + 'eagl.c', '''	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 	NGL_POST(301);

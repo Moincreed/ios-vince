@@ -1,0 +1,457 @@
+diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -408,6 +408,34 @@ step5_enable_clocks(void)
+ 		uint32_t cfg = 0x503u;
+ 
+ 		(void)PE_parse_boot_argn("vincegfx", &cfg, sizeof(cfg));
++		if (((cfg >> 8) & 7u) == 2) {
++			/* GPLL3, half of 19.2 MHz * vincegfxl (53: 509 MHz, 58: 557, 62: 595) */
++			uint32_t l = 53, p = 0x22000u;
++
++			(void)PE_parse_boot_argn("vincegfxl", &l, sizeof(l));
++			printf("adreno: GPLL3 was %#x L %u user %#x config %#x\n", reg_read(gcc_va, p), reg_read(gcc_va, p + 4),
++			    reg_read(gcc_va, p + 0x10), reg_read(gcc_va, p + 0x18));
++			reg_write(gcc_va, p, 0);
++			delay(5);
++			reg_write(gcc_va, p + 0x04, l);
++			reg_write(gcc_va, p + 0x08, 0);
++			reg_write(gcc_va, p + 0x0c, 0);
++			reg_write(gcc_va, p + 0x10, 1u << 8 | 1u);
++			reg_write(gcc_va, p + 0x18, 0x4001055bu);
++			reg_write(gcc_va, p, 2);
++			delay(10);
++			reg_write(gcc_va, p, 6);
++			for (i = 0; i < 1000 && !(reg_read(gcc_va, p) & 0x80000000u); i++) {
++				delay(2);
++			}
++			printf("adreno: GPLL3 %#x after %d\n", reg_read(gcc_va, p), i);
++			if (i == 1000) {
++				cfg = 0x103u;
++			} else {
++				reg_write(gcc_va, p, 7);
++				delay(10);
++			}
++		}
+ 		reg_write(gcc_va, GCC_GFX3D_CFG_RCGR, cfg);
+ 	}
+ 	reg_write(gcc_va, GCC_GFX3D_CMD_RCGR, reg_read(gcc_va, GCC_GFX3D_CMD_RCGR) | (1u << 0));
+diff --git a/bsd/dev/vince_speed.c b/bsd/dev/vince_speed.c
+--- a/bsd/dev/vince_speed.c
++++ b/bsd/dev/vince_speed.c
+@@ -136,6 +136,42 @@ memory_speed(const char *when)
+ 	}
+ }
+ 
++/* Clock frequencies as the GCC measures them (the debug mux, as Qualcomm's clock-gcc-8953.c). */
++static uint32_t
++gcc_count(vm_offset_t g, uint32_t ticks)
++{
++	w32(g + 0x74004, ticks);
++	for (int i = 0; i < 2000 && (r32(g + 0x74008) & (1u << 25)); i++) {
++		delay(5);
++	}
++	w32(g + 0x74004, 1u << 20 | ticks);
++	for (int i = 0; i < 4000 && !(r32(g + 0x74008) & (1u << 25)); i++) {
++		delay(5);
++	}
++	return r32(g + 0x74008) & 0x1ffffffu;
++}
++
++static void
++gcc_clocks(const char *when)
++{
++	static const struct { uint16_t id; const char *name; } clk[] = {
++		{ 0x15a, "memory" }, { 0x000, "SNOC" }, { 0x001, "SYSMMNOC" }, { 0x008, "PCNOC" }, { 0x1ea, "GPU" },
++	};
++	vm_offset_t g = ml_io_map(0x01800000, 0x80000);
++	uint32_t xo = r32(g + 0x30034), old = r32(g + 0x74000);
++
++	w32(g + 0x30034, xo | 1u);
++	for (unsigned i = 0; i < sizeof(clk) / sizeof(clk[0]); i++) {
++		w32(g + 0x74000, (old & ~0x1f1ffu) | clk[i].id | 1u << 16);
++		delay(10);
++		uint64_t n = gcc_count(g, 0x10000);
++		n = (n * 10 + 15) * 4800000ull / (0x10000 * 10 + 35);
++		printf("VINCE SPEED: %s: %s clock %llu kHz\n", when, clk[i].name, n / 1000);
++	}
++	w32(g + 0x74000, old);
++	w32(g + 0x30034, xo);
++}
++
+ static uint32_t fast_mhz;
+ 
+ static void
+@@ -157,6 +193,7 @@ speed_thread(void *arg, wait_result_t w)
+ 	}
+ 	(void)PE_parse_boot_argn("vinceddr", &ddr, sizeof(ddr));
+ 	memory_speed("before");
++	gcc_clocks("before");
+ 	if (ddr && vince_smd_map()) {
+ 		/* let the RPM change clocks at all, with the buses at their usual rates first */
+ 		(void)vince_rpm_request(0x316b6c63u, 0, 0x007a484bu, 100000, "PCNOC clock");
+@@ -166,6 +203,7 @@ speed_thread(void *arg, wait_result_t w)
+ 		(void)vince_rpm_request(0x326b6c63u, 0, 0x007a484bu, ddr, "memory clock");
+ 		vince_smd_sleep(20);
+ 		memory_speed("after the vote");
++		gcc_clocks("after the vote");
+ 	}
+ 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+ 		if (steps[i].mhz == fast_mhz) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -150,6 +150,12 @@ public:
+ 	void mdpStart(void);
+ 	void mdpTaken(void);
+ 	bool mdpFlip(const uint8_t *rec);
++	/* a swap waits here for the GPU and the panel, while iOS goes on with the next one */
++	uint8_t       fQueued[SWEET_FB_SWAP_REC_SIZE], fFlipping[SWEET_FB_SWAP_REC_SIZE];
++	bool          fSwapQueued;
++	uint32_t      fSwapSubmits;
++	thread_t      fFlipThread;
++	static void flipThread(void *arg, wait_result_t w);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -357,6 +363,9 @@ AppleCLCD::start(IOService *provider)
+ 	armVsync();
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	mdpStart();
++	if (fMdp != 0 && kernel_thread_start(&AppleCLCD::flipThread, this, &fFlipThread) != KERN_SUCCESS) {
++		fMdp = 0;
++	}
+ 	gVinceFB = this;
+ #endif
+ 
+@@ -536,30 +545,30 @@ static uint64_t sweet_fb_swap_count;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+-#if defined(ARM64_BOARD_CONFIG_VINCE)
+-	bool flipped = false;
+-
+-	if (fMdp != 0) {
+-		vince_gpu_drain();
+-	}
+-#endif
+ 	IOLockLock(fLock);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	fStatSwaps++;
+-	if (mdpFlip(rec)) {
+-		fStatFlips++;
+-		flipped = true;
+-		fDirty = false;
++	if (fMdp != 0) {
++		bool byGPU = fSwapSubmits != vince_gpu_submits;
++
++		while (fSwapQueued) {
++			IOLockSleep(fLock, &fSwapQueued, THREAD_UNINT);
++		}
++		fSwapSubmits = vince_gpu_submits;
++		memcpy(fQueued, rec, SWEET_FB_SWAP_REC_SIZE);
++		fSwapQueued = true;
++		IOLockWakeup(fLock, fQueued, true);
++		while (!byGPU && fSwapQueued) {
++			/* drawn by the CPU: nothing else keeps it from drawing into what is shown */
++			IOLockSleep(fLock, &fSwapQueued, THREAD_UNINT);
++		}
+ 	} else
+ #endif
+-	fDirty = true;
+-	IOLockUnlock(fLock);
+-#if defined(ARM64_BOARD_CONFIG_VINCE)
+-	if (flipped) {
+-		mdpTaken();
++	{
++		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++		fDirty = true;
+ 	}
+-#endif
++	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+@@ -645,6 +654,56 @@ AppleCLCD::mdpTaken(void)
+ 	}
+ }
+ 
++void
++AppleCLCD::flipThread(void *arg, __unused wait_result_t w)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++
++	IOLockLock(fb->fLock);
++	for (;;) {
++		bool flipped;
++
++		while (!fb->fSwapQueued) {
++			IOLockSleep(fb->fLock, fb->fQueued, THREAD_UNINT);
++		}
++		memcpy(fb->fFlipping, fb->fQueued, SWEET_FB_SWAP_REC_SIZE);
++		IOLockUnlock(fb->fLock);
++		vince_gpu_drain();
++		IOLockLock(fb->fLock);
++		flipped = fb->mdpFlip(fb->fFlipping);
++		if (flipped) {
++			fb->fStatFlips++;
++			fb->fDirty = false;
++		} else {
++			memcpy(fb->fPending, fb->fFlipping, SWEET_FB_SWAP_REC_SIZE);
++			fb->fDirty = true;
++		}
++		IOLockUnlock(fb->fLock);
++		if (flipped) {
++			fb->mdpTaken();
++		}
++		IOLockLock(fb->fLock);
++		fb->fSwapQueued = false;
++		IOLockWakeup(fb->fLock, &fb->fSwapQueued, false);
++	}
++}
++
++/* iOS has two pictures: the one it draws next is shown until the swap of the other is through. */
++void
++vince_fb_wait_hidden(SweetSurface *s)
++{
++	AppleCLCD *fb = gVinceFB;
++
++	if (fb == NULL || !fb->fSwapQueued || s->scanPhys == 0) {
++		return;
++	}
++	IOLockLock(fb->fLock);
++	while (fb->fSwapQueued) {
++		IOLockSleep(fb->fLock, &fb->fSwapQueued, THREAD_UNINT);
++	}
++	IOLockUnlock(fb->fLock);
++}
++
+ /* Show the picture of a swap: one layer of the whole display. False: not that. Lock held. */
+ bool
+ AppleCLCD::mdpFlip(const uint8_t *rec)
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -970,9 +970,7 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+ 		return kIOReturnNotFound;
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+-	if (s->scanPhys != 0) {
+-		vince_surface_flush(s);         /* the GPU may have drawn it since */
+-	}
++	vince_surface_for_cpu(s);
+ #endif
+ 	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
+ 		copyClientPixels(s);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -42,6 +42,10 @@ public:
+ 	uint64_t                  scanPhys;     /* the display reads it from here, or 0 (SweetFramebuffer.cpp) */
+ 	uint32_t                  scanSeed;     /* when the CPU's cache lines were last written back for the display */
+ 	bool                      scanNever;    /* not in one piece */
++	uint32_t                  gpuSeed;      /* when the CPU's cache lines were last written back for the GPU */
++	uint32_t                  gpuFence;     /* the last GPU job with it */
++	bool                      gpuClean;     /* they were */
++	bool                      gpuDirty;     /* a GPU job was given it to write since the CPU last took it */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -67,6 +71,10 @@ uint64_t vince_surface_physical(SweetSurface *s);
+ void vince_surface_flush(SweetSurface *s);
+ /* until the GPU has done all it was given, at most 100 ms; a sleep of some microseconds */
+ void vince_gpu_drain(void);
++/* before the CPU reads a surface: wait for the GPU jobs that write it and drop the old cache lines */
++void vince_surface_for_cpu(SweetSurface *s);
++/* SweetFramebuffer.cpp: before the GPU draws into a surface, until the display no longer shows it */
++void vince_fb_wait_hidden(SweetSurface *s);
+ void vince_nap(uint32_t us);
+ extern volatile uint64_t vince_gpu_waited;
+ extern volatile uint32_t vince_gpu_submits;
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -129,11 +129,17 @@ struct gpu_buffer {
+ 	uint64_t size;
+ 	uint32_t flags;
+ 	SweetSurface *surface;  /* imported: the CPU's mappings of it are cached */
+-	uint32_t seed;          /* of the surface, when the CPU's cache lines of it were last written back */
+-	bool clean;             /* they were */
+-	bool dirty;             /* the GPU writes or wrote it since the CPU's cache lines were last dropped */
+ };
+ 
++/* buffers closed while the GPU may still use them */
++#define GPU_GRAVES      512
++static struct {
++	IOMemoryDescriptor *memory;
++	SweetSurface *surface;
++	uint32_t fence;
++} gGraves[GPU_GRAVES];
++static uint32_t gGraveFirst, gGraveCount;
++
+ static IOLock *gGPULock = NULL;
+ 
+ /* ---------------- memory in one physical piece ---------------- */
+@@ -390,6 +396,18 @@ gpuSurfaceAddress(SweetSurface *s)
+ 	return pa + s->allocSize <= 0x100000000ull ? pa : 0;
+ }
+ 
++void
++vince_surface_for_cpu(SweetSurface *s)
++{
++	if (s->gpuDirty) {
++		if (vince_gpu_ready()) {
++			(void)gpuWait(s->gpuFence, 1000);
++		}
++		s->gpuDirty = false;
++		gpuFlush((const uint8_t *)s->kernelAddress(), s->allocSize);
++	}
++}
++
+ void
+ vince_gpu_drain(void)
+ {
+@@ -487,7 +505,6 @@ private:
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn gemInfo(struct msm_gem_info *request);
+ 	IOReturn surface(struct vince_gpu_surface *request);
+-	void cpuTakesSurfaces(void);
+ 	IOReturn submit(struct msm_gem_submit *request);
+ 	void freeBuffer(struct gpu_buffer *b);
+ 
+@@ -518,23 +535,38 @@ VinceGPUUserClient::start(IOService *provider)
+ 	return IOUserClient::start(provider);
+ }
+ 
++static void
++reapGraves(void)
++{
++	while (gGraveCount != 0 && vince_gpu_done(gGraves[gGraveFirst].fence)) {
++		gGraves[gGraveFirst].memory->release();
++		OSSafeReleaseNULL(gGraves[gGraveFirst].surface);
++		gGraveFirst = (gGraveFirst + 1) % GPU_GRAVES;
++		gGraveCount--;
++	}
++}
++
++/* gGPULock held */
+ void
+ VinceGPUUserClient::freeBuffer(struct gpu_buffer *b)
+ {
+ 	if (b->memory != NULL) {
+ 		/* physical addresses: the GPU must not be using the pages when someone else gets them */
+-		if (!gpuWait(vince_gpu_last(), vince_gpu_ready() ? 2000 : 0)) {
+-			printf("VinceGPU: the GPU is stuck, buffer 0x%llx is not freed\n", b->address);
+-			b->memory->retain();
+-			if (b->surface != NULL) {
+-				b->surface->retain();
++		reapGraves();
++		if (gGraveCount == GPU_GRAVES) {
++			if (!gpuWait(gGraves[gGraveFirst].fence, vince_gpu_ready() ? 2000 : 0)) {
++				printf("VinceGPU: the GPU is stuck, buffer 0x%llx is not freed\n", b->address);
++				gGraveFirst = (gGraveFirst + 1) % GPU_GRAVES;
++				gGraveCount--;
+ 			}
++			reapGraves();
+ 		}
+-		if (b->surface != NULL && b->dirty) {
+-			gpuFlush(b->kernel, b->size);
+-		}
+-		b->memory->release();
+-		OSSafeReleaseNULL(b->surface);
++		uint32_t at = (gGraveFirst + gGraveCount++) % GPU_GRAVES;
++
++		gGraves[at].memory = b->memory;
++		gGraves[at].surface = b->surface;
++		gGraves[at].fence = vince_gpu_last();
++		reapGraves();
+ 	}
+ 	bzero(b, sizeof(*b));
+ }
+@@ -701,26 +733,6 @@ VinceGPUUserClient::surface(struct vince_gpu_surface *request)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* After a wait: what the GPU wrote into surfaces is what the CPU must read. */
+-void
+-VinceGPUUserClient::cpuTakesSurfaces(void)
+-{
+-	IOLockLock(gGPULock);
+-	if (fBuffers != NULL && vince_gpu_done(vince_gpu_last())) {
+-		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+-			struct gpu_buffer *b = &fBuffers[i];
+-			if (b->memory != NULL && b->dirty) {
+-				/* a picture for the display: its CPU cache lines are dropped when it is locked */
+-				if (b->surface == NULL || b->surface->scanPhys == 0) {
+-					gpuFlush(b->kernel, b->size);
+-				}
+-				b->dirty = false;
+-			}
+-		}
+-	}
+-	IOLockUnlock(gGPULock);
+-}
+-
+ IOReturn
+ VinceGPUUserClient::gemInfo(struct msm_gem_info *request)
+ {
+@@ -770,6 +782,7 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 	}
+ 
+ 	IOLockLock(gGPULock);
++	reapGraves();
+ 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
+ 		struct gpu_buffer *b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
+ 		if (b == NULL || (cmds[i].size & 3) || (cmds[i].submit_offset & 3) ||
+@@ -787,19 +800,26 @@ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ 			/* The CPU writes into a surface between a lock and an unlock, and that changes the seed. */
+ 			uint32_t seed = *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
+ 
+-			if (!b->clean || b->seed != seed) {
+-				gpuFlush(b->kernel, b->size);
+-				b->clean = true;
+-				b->seed = seed;
+-			}
+ 			if (bos[i].flags & GPU_SUBMIT_BO_WRITE) {
+-				b->dirty = true;
++				vince_fb_wait_hidden(b->surface);
++			}
++			if (!b->surface->gpuClean || b->surface->gpuSeed != seed) {
++				gpuFlush(b->kernel, b->size);
++				b->surface->gpuClean = true;
++				b->surface->gpuSeed = seed;
+ 			}
+ 		}
+ 	}
+ 
+ 	request->fence = vince_gpu_submit(addresses, words, count);
+ 	OSIncrementAtomic((volatile SInt32 *)&vince_gpu_submits);
++	for (uint32_t i = 0; i < request->nr_bos; i++) {
++		struct gpu_buffer *b = buffer(bos[i].handle);
++		if (b != NULL && b->surface != NULL && (bos[i].flags & GPU_SUBMIT_BO_WRITE)) {
++			b->surface->gpuFence = request->fence;
++			b->surface->gpuDirty = true;
++		}
++	}
+ 	IOLockUnlock(gGPULock);
+ 
+ 	if (request->fence == 0) {
+@@ -944,8 +964,6 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		patience = millisecondsUntil(&r.cpuPrep.timeout);
+ 		if (!gpuWaitUser(vince_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
+-		} else {
+-			cpuTakesSurfaces();
+ 		}
+ 		break;
+ 	case kVinceGpuSurface:
+@@ -958,8 +976,6 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		patience = millisecondsUntil(&r.waitFence.timeout);
+ 		if (!gpuWaitUser(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
+-		} else {
+-			cpuTakesSurfaces();
+ 		}
+ 		break;
+ 	case kMsmGemMadvise:
