@@ -1,0 +1,99 @@
+diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -856,6 +856,20 @@ vince_gpu_ready(void)
+ 	return gpu_ready;
+ }
+ 
++/* A hang: what the registers say, and no more work for the GPU until the next boot. */
++void
++vince_gpu_lost(const char *who, uint32_t fence)
++{
++	if (gpu_ready) {
++		gpu_ready = false;
++		printf("adreno: GPU HANG (%s waits for %u, done %u, last %u): RPTR=%u WPTR=%u RBBM_STATUS=%#x INT0=%#x "
++		    "HW_FAULT=%#x CP_INT=%#x PROTECT=%#x
++", who, fence, gmem_r32(GPU_SCRATCH_OFF + 0x20), gpu_fence,
++		    gr(A5_CP_RB_RPTR), rb_wptr, gr(A5_RBBM_STATUS), gr(A5_RBBM_INT_0_STATUS), gr(A5_CP_HW_FAULT),
++		    gr(A5_CP_INTERRUPT_STATUS), gr(A5_CP_PROTECT_STATUS));
++	}
++}
++
+ uint32_t
+ vince_gpu_last(void)
+ {
+@@ -948,7 +962,7 @@ vince_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t coun
+ 	}
+ 	rb_emit(pkt7(CP_WAIT_MEM_WRITES, 0));
+ 	/* CACHE_FLUSH_TS: the fence is written when the GPU's caches are in memory */
+-	rb_emit(pkt7(46 /* CP_EVENT_WRITE */, 4));
++	rb_emit(pkt7(70 /* CP_EVENT_WRITE */, 4));
+ 	rb_emit(4 /* CACHE_FLUSH_TS */);
+ 	rb_emit(GPU_MEM_PA + GPU_SCRATCH_OFF + 0x20);
+ 	rb_emit(0);
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -26,6 +26,8 @@ bool vince_gpu_parameter(uint32_t which, uint64_t *value);
+ uint32_t vince_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ bool vince_gpu_done(uint32_t fence);
+ uint32_t vince_gpu_last(void);
++void vince_gpu_lost(const char *who, uint32_t fence);
++void proc_signal(int pid, int signum);
+ void VinceGPUStart(void);
+ void VinceGPUStop(void);
+ }
+@@ -160,6 +162,26 @@ gpuWait(uint32_t fence, int64_t patienceMs)
+ 	return true;
+ }
+ 
++/*
++ * A wait asked for by a program. Mesa waits for an hour: after 5 seconds the GPU hangs. The program is killed then, so
++ * that it starts again without the GPU (backboardd draws with the CPU when the GPU does not answer).
++ */
++static bool
++gpuWaitUser(uint32_t fence, int64_t patienceMs)
++{
++	if (gpuWait(fence, patienceMs < 5000 ? patienceMs : 5000)) {
++		return true;
++	}
++	if (patienceMs >= 5000) {
++		char name[24] = "";
++
++		proc_selfname(name, sizeof(name));
++		vince_gpu_lost(name, fence);
++		proc_signal(proc_selfpid(), 9 /* SIGKILL */);
++	}
++	return false;
++}
++
+ /* The GPU does not see the CPU's caches: write back and drop the lines of a buffer. */
+ static void
+ gpuFlush(const uint8_t *p, uint64_t size)
+@@ -302,7 +324,7 @@ VinceGPUUserClient::freeBuffer(struct gpu_buffer *b)
+ {
+ 	if (b->memory != NULL) {
+ 		/* physical addresses: the GPU must not be using the pages when someone else gets them */
+-		if (!gpuWait(vince_gpu_last(), 2000)) {
++		if (!gpuWait(vince_gpu_last(), vince_gpu_ready() ? 2000 : 0)) {
+ 			printf("VinceGPU: the GPU is stuck, buffer 0x%llx is not freed\n", b->address);
+ 			b->memory->retain();
+ 			if (b->surface != NULL) {
+@@ -688,7 +710,7 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		break;
+ 	case kMsmGemCpuPrep:
+ 		patience = millisecondsUntil(&r.cpuPrep.timeout);
+-		if (!gpuWait(vince_gpu_last(), patience)) {
++		if (!gpuWaitUser(vince_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
+ 		} else {
+ 			cpuTakesSurfaces();
+@@ -702,7 +724,7 @@ VinceGPUUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArguments
+ 		break;
+ 	case kMsmWaitFence:
+ 		patience = millisecondsUntil(&r.waitFence.timeout);
+-		if (!gpuWait(r.waitFence.fence, patience)) {
++		if (!gpuWaitUser(r.waitFence.fence, patience)) {
+ 			ret = kIOReturnTimeout;
+ 		} else {
+ 			cpuTakesSurfaces();
