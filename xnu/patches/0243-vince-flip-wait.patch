@@ -1,0 +1,154 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -146,7 +146,9 @@ public:
+ 	uint8_t      *fShot;
+ 	uint32_t      fStatSwaps, fStatFlips, fStatSubmits;
+ 	uint64_t      fStatTime, fStatWaited;
++	uint32_t      fStatLate, fStatUnderruns;
+ 	void mdpStart(void);
++	void mdpTaken(void);
+ 	bool mdpFlip(const uint8_t *rec);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -433,12 +435,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			if (fb->fStatSwaps > 10) {
+ 				uint64_t wns = 0;
+ 				absolutetime_to_nanoseconds(waited - fb->fStatWaited, &wns);
+-				IOLog("SWEET FB: %u frames (%u by the hardware) in %llu ms, GPU: %u jobs, waited %llu ms\n",
+-				    fb->fStatSwaps, fb->fStatFlips, ns / 1000000, vince_gpu_submits - fb->fStatSubmits,
++				IOLog("SWEET FB: %u frames (%u by the hardware, %u late, status 0x%x) in %llu ms, GPU: %u jobs, waited %llu ms\n",
++				    fb->fStatSwaps, fb->fStatFlips, fb->fStatLate,
++				    fb->fMdp != 0 ? *(volatile uint32_t *)(fb->fMdp + 0x14) : 0, ns / 1000000, vince_gpu_submits - fb->fStatSubmits,
+ 				    wns / 1000000);
+ 			}
+ 			fb->fStatTime = now;
+-			fb->fStatSwaps = fb->fStatFlips = 0;
++			fb->fStatSwaps = fb->fStatFlips = fb->fStatLate = 0;
++			if (fb->fMdp != 0) {
++				*(volatile uint32_t *)(fb->fMdp + 0x18) = ~0u;
++			}
+ 			fb->fStatSubmits = vince_gpu_submits;
+ 			fb->fStatWaited = waited;
+ 		}
+@@ -530,17 +536,30 @@ static uint64_t sweet_fb_swap_count;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	bool flipped = false;
++
++	if (fMdp != 0) {
++		vince_gpu_drain();
++	}
++#endif
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	fStatSwaps++;
+ 	if (mdpFlip(rec)) {
+ 		fStatFlips++;
++		flipped = true;
+ 		fDirty = false;
+ 	} else
+ #endif
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	if (flipped) {
++		mdpTaken();
++	}
++#endif
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+@@ -607,6 +626,25 @@ AppleCLCD::mdpStart(void)
+ 	}
+ }
+ 
++/*
++ * Until the panel has begun the frame with the picture of the last swap. iOS has two pictures, and draws into the other
++ * one as soon as the swap is done: it must not be shown any more.
++ */
++void
++AppleCLCD::mdpTaken(void)
++{
++	uint64_t start = mach_absolute_time(), ns = 0;
++
++	while (MDP_R(MDP_CTL0 + 0x18) & 1) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		if (ns > 25000000) {
++			fStatLate++;
++			break;
++		}
++		vince_nap(500);
++	}
++}
++
+ /* Show the picture of a swap: one layer of the whole display. False: not that. Lock held. */
+ bool
+ AppleCLCD::mdpFlip(const uint8_t *rec)
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -65,6 +65,9 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+ /* VinceGPU.cpp: the address of a surface in one physical piece below 4 GB, or 0; write back and drop its cache lines */
+ uint64_t vince_surface_physical(SweetSurface *s);
+ void vince_surface_flush(SweetSurface *s);
++/* until the GPU has done all it was given, at most 100 ms; a sleep of some microseconds */
++void vince_gpu_drain(void);
++void vince_nap(uint32_t us);
+ extern volatile uint64_t vince_gpu_waited;
+ extern volatile uint32_t vince_gpu_submits;
+ #endif
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -13,6 +13,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+ #include <sys/systm.h>
+@@ -302,6 +303,15 @@ millisecondsUntil(const struct msm_timespec *when)
+ 	return left_ns / NSEC_PER_MSEC;
+ }
+ 
++void
++vince_nap(uint32_t us)
++{
++	static int event;
++
++	assert_wait_timeout((event_t)&event, THREAD_UNINT, us, NSEC_PER_USEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static bool
+ gpuWait(uint32_t fence, int64_t patienceMs)
+ {
+@@ -313,7 +323,7 @@ gpuWait(uint32_t fence, int64_t patienceMs)
+ 		if ((int64_t)elapsedMs >= patienceMs) {
+ 			return vince_gpu_done(fence);
+ 		}
+-		IOSleep(1);
++		vince_nap(250);
+ 	}
+ 	return true;
+ }
+@@ -380,6 +390,14 @@ gpuSurfaceAddress(SweetSurface *s)
+ 	return pa + s->allocSize <= 0x100000000ull ? pa : 0;
+ }
+ 
++void
++vince_gpu_drain(void)
++{
++	if (vince_gpu_ready()) {
++		(void)gpuWait(vince_gpu_last(), 100);
++	}
++}
++
+ uint64_t
+ vince_surface_physical(SweetSurface *s)
+ {
