@@ -28,7 +28,15 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	kAKSGetDeviceState   = 17,
  	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
  	kAKSAssertHold       = 26,
-@@ -54,10 +58,209 @@
+@@ -47,6 +51,7 @@
+ 	kAKSUnloadSessionBags = 55,
+ 	kAKSNotifyStateSet   = 102,
+ 	kAKSNotifyStateIsSet = 103,
++	kAKSSystemConfig     = 105,     /* keybagd, after a passcode change: handle and two values */
+ 	kAKSAssertConsume    = 101,     /* aks_assert_consume */
+ };
+ 
+@@ -54,10 +59,209 @@
  #define SWEET_AKS_SYSTEM_HANDLE 0
  
  /*
@@ -241,7 +249,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  
  class AppleKeyStore : public IOService {
  	OSDeclareDefaultStructors(AppleKeyStore);
-@@ -74,6 +277,7 @@
+@@ -74,6 +278,7 @@
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -249,7 +257,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
  	registerService();
  	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
-@@ -107,7 +311,13 @@
+@@ -107,7 +312,13 @@
  		if (len > args->structureOutputDescriptor->getLength()) {
  			return kIOReturnNoSpace;
  		}
@@ -263,7 +271,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->structureOutputDescriptorSize = len;
  		return kIOReturnSuccess;
  	}
-@@ -214,13 +424,19 @@
+@@ -214,13 +425,19 @@
  		const char *key;
  		uint8_t value;
  	} fields[] = {
@@ -285,7 +293,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	}
  	buf[0] = 0x31;
  	buf[1] = (uint8_t)(n - 2);
-@@ -247,13 +463,33 @@
+@@ -247,13 +464,38 @@
  	uint32_t out_struct = sweet_aks_struct_out_size(args);
  	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
  
@@ -313,6 +321,11 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +	case kAKSLoadBag:
 +		ret = sweet_aks_load_bag(args);
 +		break;
++	case kAKSSystemConfig:
++		IOLog("SWEET AKS: config %llu %llu %llu\n", arg0,
++		    in_scalars > 1 ? args->scalarInput[1] : 0, in_scalars > 2 ? args->scalarInput[2] : 0);
++		args->scalarOutputCount = 0;
++		break;
 +	case kAKSChangeSecret:
 +		ret = sweet_aks_change_secret(args);
 +		break;
@@ -322,7 +335,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	case kAKSAssertHold:
  	case kAKSAssertDrop:
  	case kAKSAssertConsume:
-@@ -274,7 +510,7 @@
+@@ -274,7 +516,7 @@
  			ret = kIOReturnBadArgument;
  			break;
  		}
@@ -331,7 +344,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->scalarOutputCount = 1;
  		break;
  	case kAKSNotifyStateIsSet:
-@@ -299,6 +535,9 @@
+@@ -299,6 +541,9 @@
  		ret = kIOReturnUnsupported;
  		break;
  	}
