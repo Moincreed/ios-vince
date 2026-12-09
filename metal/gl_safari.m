@@ -32,9 +32,10 @@ static NSString *const vs_script =
     "function r(m){m=String(m);if(m==last)return;last=m;"
     "try{window.webkit.messageHandlers.vincesafari.postMessage(m)}catch(e){}}"
     "var M=window.MediaSource;"
-    "r(location.host+': MediaSource '+(typeof M)+(M&&M.isTypeSupported?"
-    "(', avc1 '+M.isTypeSupported('video/mp4; codecs=\\\"avc1.64001f\\\"')+', vp9 '+"
-    "M.isTypeSupported('video/webm; codecs=\\\"vp9\\\"')):'')+', ManagedMediaSource '+(typeof window.ManagedMediaSource));"
+    "var T=['video/mp4','video/mp4; codecs=\\\"avc1.42E01E\\\"','video/mp4; codecs=\\\"avc1.64001f\\\"',"
+    "'audio/mp4; codecs=\\\"mp4a.40.2\\\"','video/webm; codecs=\\\"vp9\\\"'],a=[],e=document.createElement('video');"
+    "for(var i=0;i<T.length;i++)a.push(T[i].replace(/ codecs=|\\\"/g,'')+' '+(M&&M.isTypeSupported?M.isTypeSupported(T[i]):'-')+'/'+e.canPlayType(T[i]));"
+    "r(location.host+': MediaSource '+(typeof M)+', ManagedMediaSource '+(typeof window.ManagedMediaSource)+'; MSE/video: '+a.join(', '));"
     "var c=URL.createObjectURL;URL.createObjectURL=function(o){var u=c.apply(this,arguments);"
     "try{if(o&&/MediaSource/.test(o.constructor.name))r(location.host+': page streams through '+o.constructor.name)}catch(e){}return u};"
     "setInterval(function(){var v=document.querySelector('video');"
@@ -96,6 +97,23 @@ vs_init(id self, SEL sel, CGRect frame, id config)
 		vs_log("no preferences to change");
 	}
 	if ([config isKindOfClass:[WKWebViewConfiguration class]]) {
+		/*
+		 * WebKit refuses a MediaSource type when it is on the list of types that need hardware decoding; this phone
+		 * decodes video in software.
+		 */
+		SEL hw = sel_registerName("_mediaContentTypesRequiringHardwareSupport");
+		SEL sethw = sel_registerName("_setMediaContentTypesRequiringHardwareSupport:");
+
+		if ([config respondsToSelector:hw] && [config respondsToSelector:sethw]) {
+			id old = ((id (*)(id, SEL))objc_msgSend)(config, hw);
+
+			if (vs_done == 1) {
+				vs_log([[NSString stringWithFormat:@"types needing hardware decoding were: %@", old] UTF8String]);
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(config, sethw, [old isKindOfClass:[NSArray class]] ? (id)@[] : (id)@"");
+		} else if (vs_done == 1) {
+			vs_log("no list of types needing hardware decoding");
+		}
 		vs_watch(config);
 	}
 	return vs_orig_init(self, sel, frame, config);
