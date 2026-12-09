@@ -28,7 +28,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	kAKSGetDeviceState   = 17,
  	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
  	kAKSAssertHold       = 26,
-@@ -54,10 +58,204 @@
+@@ -54,10 +58,209 @@
  #define SWEET_AKS_SYSTEM_HANDLE 0
  
  /*
@@ -157,7 +157,12 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +		return kIOReturnBadArgument;
 +	}
 +	if (args->structureInputDescriptor != NULL) {
++		IOReturn r = args->structureInputDescriptor->prepare();
++		if (r != kIOReturnSuccess) {
++			return r;
++		}
 +		args->structureInputDescriptor->readBytes(0, &b, sizeof(b));
++		args->structureInputDescriptor->complete();
 +	} else if (args->structureInput != NULL) {
 +		memcpy(&b, args->structureInput, sizeof(b));
 +	} else {
@@ -236,7 +241,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  
  class AppleKeyStore : public IOService {
  	OSDeclareDefaultStructors(AppleKeyStore);
-@@ -74,6 +272,7 @@
+@@ -74,6 +277,7 @@
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -244,7 +249,21 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
  	registerService();
  	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
-@@ -214,13 +413,19 @@
+@@ -107,7 +311,13 @@
+ 		if (len > args->structureOutputDescriptor->getLength()) {
+ 			return kIOReturnNoSpace;
+ 		}
++		/* User memory has to be wired (prepared) before writeBytes. */
++		IOReturn r = args->structureOutputDescriptor->prepare();
++		if (r != kIOReturnSuccess) {
++			return r;
++		}
+ 		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		args->structureOutputDescriptor->complete();
+ 		args->structureOutputDescriptorSize = len;
+ 		return kIOReturnSuccess;
+ 	}
+@@ -214,13 +424,19 @@
  		const char *key;
  		uint8_t value;
  	} fields[] = {
@@ -266,7 +285,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	}
  	buf[0] = 0x31;
  	buf[1] = (uint8_t)(n - 2);
-@@ -247,13 +452,33 @@
+@@ -247,13 +463,33 @@
  	uint32_t out_struct = sweet_aks_struct_out_size(args);
  	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
  
@@ -303,7 +322,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	case kAKSAssertHold:
  	case kAKSAssertDrop:
  	case kAKSAssertConsume:
-@@ -274,7 +499,7 @@
+@@ -274,7 +510,7 @@
  			ret = kIOReturnBadArgument;
  			break;
  		}
@@ -312,7 +331,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->scalarOutputCount = 1;
  		break;
  	case kAKSNotifyStateIsSet:
-@@ -299,6 +524,9 @@
+@@ -299,6 +535,9 @@
  		ret = kIOReturnUnsupported;
  		break;
  	}
