@@ -9,11 +9,11 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +#  if defined(ARM64_BOARD_CONFIG_VINCE)
 +/*
 + * This kernel is built for the macOS platform, where a user map may reach MACH_VM_MAX_ADDRESS, 47 bits. The Cortex-A53
-+ * kernel translates only 39 bits of user address (4K pages, T0SZ 25), and the 1 GB block from 0xFC0000000 holds the
-+ * commpage. The YouTube app's allocator asked for 0x13cd58000000, got it, and died on its first store there. Every
-+ * user map stops below the commpage block, the size an iPhone gives its jumbo maps.
++ * kernel translates only 39 bits of user address (4K pages, T0SZ 25). The YouTube app's allocator asked for
++ * 0x13cd58000000, got it, and died on its first store there (WhatsApp's the same way). User maps end at 2^39. (Ending
++ * them below the commpage block, at 0xFC0000000, stopped the phone booting.)
 + */
-+SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0000000FC0000000ULL;
++SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0000008000000000ULL;
 +#  elif defined(XNU_TARGET_OS_OSX)
  SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = MACH_VM_MAX_ADDRESS;
  #  else
