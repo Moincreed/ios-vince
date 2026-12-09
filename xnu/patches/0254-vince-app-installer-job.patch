@@ -1,0 +1,25 @@
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -738,6 +738,21 @@ vince_rootfix(void)
+ 		}
+ 		printf("VINCE ROOTFIX: vmd / axassetsd stand-ins, launchd cache: %d / %d replaced\n", e1, e2);
+ 	}
++	/*
++	 * vince-installer (userland/src/installer.c, from the boot package) installs the .ipa files downloaded on the phone.
++	 * It runs as the launchd job of IOMFB_FDR_Loader (display calibration data, which this phone does not have: it exited
++	 * with status 1 at every boot), as root at boot. A path of the same length again.
++	 */
++	{
++		static const uint8_t prefix25[] = { 0x5f, 0x10, 25 };
++
++		e1 = 0;
++		if (vf_exists("/usr/bin/vince-installer")) {
++			e1 = vf_patch_string("/System/Library/xpc/launchd.plist", prefix25, sizeof(prefix25),
++			    "/usr/bin/IOMFB_FDR_Loader", "/usr/bin//vince-installer");
++		}
++		printf("VINCE ROOTFIX: app installer in the launchd cache: %d replaced\n", e1);
++	}
+ 	/*
+ 	 * Wallpaper: no Apple wallpaper on this root fits the 414x896@2x screen, so WallpaperKit made up a solid black one
+ 	 * (identifier 400) and PosterBoard stored it. The boot package adds a picture with that identifier, for any screen. Once,

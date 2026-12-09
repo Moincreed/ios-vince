@@ -33,9 +33,13 @@ jobs:
               if [ -e "$SDK/System/Library/Frameworks/IOKit.framework" ]; then extra="-framework IOKit"
               else extra="-Wl,-undefined,dynamic_lookup"; fi
             fi
+            # extra flags from a "// build: ..." line; entitlements from userland/src/NAME.ent.plist when there is one
+            extra="$extra $(sed -n 's#^// build: ##p' "$f")"
+            ent=userland/ent.plist
+            [ -e "userland/src/$n.ent.plist" ] && ent="userland/src/$n.ent.plist"
             xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 -isysroot "$SDK" -O2 -fblocks \
               -framework CoreFoundation $extra -Wall -o "out/vince-$n" "$f"
-            codesign -f -s - --entitlements userland/ent.plist "out/vince-$n"
+            codesign -f -s - --entitlements "$ent" "out/vince-$n"
             file "out/vince-$n"
             ls -la "out/vince-$n"
           done
