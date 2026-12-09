@@ -1,0 +1,265 @@
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -1,6 +1,6 @@
+ /*
+- * Built-in AppleKeyStore for SWEET: a device without a passcode whose
+- * system keybag is always loaded and unlocked.
++ * Built-in AppleKeyStore for SWEET: the system keybag is always loaded; a
++ * passcode set in Settings is checked here to unlock (no SEP, no class keys).
+  *
+  * Apple's AppleKeyStore kext (closed, SEP-backed) owns the keybags behind
+  * data protection. libaks (AppleKeyStore.framework, statically in keybagd)
+@@ -24,6 +24,10 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
++#include <libkern/crypto/sha2.h>
++#include <IOKit/IOLocks.h>
++#include <sys/types.h>
++extern "C" int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -40,6 +44,8 @@
+ 	kAKSUnlockBag        = 12,
+ 	kAKSLockBag          = 13,
+ 	kAKSGetSystem        = 14,
++	kAKSChangeSecret     = 15,
++	kAKSLockDevice       = 16,
+ 	kAKSGetDeviceState   = 17,
+ 	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
+ 	kAKSAssertHold       = 26,
+@@ -54,10 +60,150 @@
+ #define SWEET_AKS_SYSTEM_HANDLE 0
+ 
+ /*
+- * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
+- * (MobileKeyBag MKBDeviceUnlockedSinceBoot); clear lock bits = unlocked.
++ * aks lock state bits (aks_get_lock_state): bit 0 locked, bit 1 "no passcode"
++ * (without it Settings believed a passcode was set), bit 2 "unlocked since
++ * boot" (MobileKeyBag MKBDeviceUnlockedSinceBoot).
+  */
+-#define SWEET_AKS_LOCK_STATE    0x4
++#define SWEET_AKS_STATE_LOCKED      0x1
++#define SWEET_AKS_STATE_NO_PASSCODE 0x2
++#define SWEET_AKS_STATE_UNLOCKED_SINCE_BOOT 0x4
++/*
++ * MKBGetDeviceLockState() returns "sls" of the device state: 0 unlocked,
++ * 1 locked, 3 disabled (no passcode). Settings reads it to know whether a
++ * passcode is set.
++ */
++#define SWEET_AKS_MKB_UNLOCKED 0
++#define SWEET_AKS_MKB_LOCKED   1
++#define SWEET_AKS_MKB_DISABLED 3
++/* A wrong passcode: MobileKeyBag turns kIOReturnNotReadable into its "bad passcode" error. */
++#define SWEET_AKS_BAD_PASSCODE kIOReturnNotReadable
++#define SWEET_AKS_MAX_SECRET   128
++
++/*
++ * The passcode, kept as a salted SHA-256 (no SEP here). Setting one, checking
++ * it to unlock and locking go through the selectors keybagd calls.
++ */
++static struct {
++	bool    has_passcode;
++	bool    locked;
++	uint8_t hash[SHA256_DIGEST_LENGTH];
++} sweet_aks;
++static IOLock *sweet_aks_lock;
++
++static void
++sweet_aks_hash(const uint8_t *secret, uint32_t len, uint8_t out[SHA256_DIGEST_LENGTH])
++{
++	static const char salt[] = "vince-aks-passcode-v1";
++	SHA256_CTX ctx;
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, salt, sizeof(salt));
++	SHA256_Update(&ctx, secret, len);
++	SHA256_Final(out, &ctx);
++}
++
++static uint32_t
++sweet_aks_state_bits(void)
++{
++	uint32_t s = SWEET_AKS_STATE_UNLOCKED_SINCE_BOOT;
++	if (!sweet_aks.has_passcode) {
++		s |= SWEET_AKS_STATE_NO_PASSCODE;
++	} else if (sweet_aks.locked) {
++		s |= SWEET_AKS_STATE_LOCKED;
++	}
++	return s;
++}
++
++static uint8_t
++sweet_aks_mkb_state(void)
++{
++	if (!sweet_aks.has_passcode) {
++		return SWEET_AKS_MKB_DISABLED;
++	}
++	return sweet_aks.locked ? SWEET_AKS_MKB_LOCKED : SWEET_AKS_MKB_UNLOCKED;
++}
++
++/* Copy a secret from the calling process (ptr, len scalars) and hash it. */
++static IOReturn
++sweet_aks_user_secret(uint64_t uptr, uint64_t len, uint8_t out[SHA256_DIGEST_LENGTH])
++{
++	uint8_t buf[SWEET_AKS_MAX_SECRET];
++	if (len > sizeof(buf) || (len != 0 && uptr == 0)) {
++		return kIOReturnBadArgument;
++	}
++	if (len != 0 && copyin((user_addr_t)uptr, buf, (vm_size_t)len) != 0) {
++		return kIOReturnBadArgument;
++	}
++	sweet_aks_hash(buf, (uint32_t)len, out);
++	bzero(buf, sizeof(buf));
++	return kIOReturnSuccess;
++}
++
++static bool
++sweet_aks_matches(const uint8_t h[SHA256_DIGEST_LENGTH])
++{
++	uint8_t d = 0;
++	for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
++		d |= (uint8_t)(h[i] ^ sweet_aks.hash[i]);
++	}
++	return d == 0;
++}
++
++/* Unlock (device or bag): scalars handle, secret ptr, secret len. */
++static IOReturn
++sweet_aks_unlock(IOExternalMethodArguments *args)
++{
++	uint8_t h[SHA256_DIGEST_LENGTH];
++	if (!sweet_aks.has_passcode) {
++		sweet_aks.locked = false;
++		return kIOReturnSuccess;
++	}
++	if (args->scalarInputCount < 3) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn r = sweet_aks_user_secret(args->scalarInput[1], args->scalarInput[2], h);
++	if (r != kIOReturnSuccess) {
++		return r;
++	}
++	if (!sweet_aks_matches(h)) {
++		return SWEET_AKS_BAD_PASSCODE;
++	}
++	sweet_aks.locked = false;
++	return kIOReturnSuccess;
++}
++
++/*
++ * Change the passcode (aks_change_secret): scalars handle, generation op,
++ * flags, old ptr, old len, new ptr, new len, ... An empty new secret removes
++ * the passcode. One scalar out (the bag generation).
++ */
++static IOReturn
++sweet_aks_change_secret(IOExternalMethodArguments *args)
++{
++	uint8_t oldh[SHA256_DIGEST_LENGTH], newh[SHA256_DIGEST_LENGTH];
++	if (args->scalarInputCount < 7) {
++		return kIOReturnBadArgument;
++	}
++	const uint64_t *in = args->scalarInput;
++	IOLog("SWEET AKS: change secret op %llu flags 0x%llx old %llu new %llu\n", in[1], in[2], in[4], in[6]);
++	IOReturn r = sweet_aks_user_secret(in[3], in[4], oldh);
++	if (r == kIOReturnSuccess) {
++		r = sweet_aks_user_secret(in[5], in[6], newh);
++	}
++	if (r != kIOReturnSuccess) {
++		return r;
++	}
++	if (sweet_aks.has_passcode && !sweet_aks_matches(oldh)) {
++		return SWEET_AKS_BAD_PASSCODE;
++	}
++	sweet_aks.has_passcode = in[6] != 0;
++	memcpy(sweet_aks.hash, newh, sizeof(newh));
++	sweet_aks.locked = false;
++	if (args->scalarOutputCount >= 1) {
++		args->scalarOutput[0] = 1;
++		args->scalarOutputCount = 1;
++	}
++	return kIOReturnSuccess;
++}
+ 
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+@@ -74,6 +220,7 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	sweet_aks_lock = IOLockAlloc();
+ 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+ 	registerService();
+ 	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
+@@ -214,13 +361,19 @@
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
++		{ "ss", 0 }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];
+ 	uint32_t n = 2;
+ 	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+-		n += sweet_aks_der_pair(buf + n, fields[i].key, fields[i].value);
++		uint8_t v = fields[i].value;
++		if (i == 0) {
++			v = (uint8_t)sweet_aks_state_bits();
++		} else if (i == 1) {
++			v = sweet_aks_mkb_state();
++		}
++		n += sweet_aks_der_pair(buf + n, fields[i].key, v);
+ 	}
+ 	buf[0] = 0x31;
+ 	buf[1] = (uint8_t)(n - 2);
+@@ -247,13 +400,26 @@
+ 	uint32_t out_struct = sweet_aks_struct_out_size(args);
+ 	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
+ 
++	if (sweet_aks_lock != NULL) {
++		IOLockLock(sweet_aks_lock);
++	}
+ 	switch (selector) {
+-	case kAKSOpen:
+-	case kAKSUnloadBag:
+-	case kAKSSetSystem:
+ 	case kAKSUnlockDevice:
+ 	case kAKSUnlockBag:
++		args->scalarOutputCount = 0;
++		ret = sweet_aks_unlock(args);
++		break;
+ 	case kAKSLockBag:
++	case kAKSLockDevice:
++		args->scalarOutputCount = 0;
++		sweet_aks.locked = sweet_aks.has_passcode;
++		break;
++	case kAKSChangeSecret:
++		ret = sweet_aks_change_secret(args);
++		break;
++	case kAKSOpen:
++	case kAKSUnloadBag:
++	case kAKSSetSystem:
+ 	case kAKSAssertHold:
+ 	case kAKSAssertDrop:
+ 	case kAKSAssertConsume:
+@@ -274,7 +440,7 @@
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
+-		args->scalarOutput[0] = SWEET_AKS_LOCK_STATE;
++		args->scalarOutput[0] = sweet_aks_state_bits();
+ 		args->scalarOutputCount = 1;
+ 		break;
+ 	case kAKSNotifyStateIsSet:
+@@ -299,6 +465,9 @@
+ 		ret = kIOReturnUnsupported;
+ 		break;
+ 	}
++	if (sweet_aks_lock != NULL) {
++		IOLockUnlock(sweet_aks_lock);
++	}
+ 
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
