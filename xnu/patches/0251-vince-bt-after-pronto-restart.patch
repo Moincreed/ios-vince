@@ -1,0 +1,105 @@
+diff --git a/bsd/dev/vince_bt.c b/bsd/dev/vince_bt.c
+--- a/bsd/dev/vince_bt.c
++++ b/bsd/dev/vince_bt.c
+@@ -409,26 +409,29 @@ vbt_set_address(uint8_t *buf, uint32_t bufsz)
+ }
+ 
+ 
+-static void
+-vbt_thread(void *arg, wait_result_t w)
++extern volatile uint32_t vince_pronto_generation;
++
++/* find and open the two channels; 0 ok */
++static int
++vbt_channels(void)
+ {
+-#pragma unused(arg, w)
+-	uint8_t buf[MAXH4];
+ 	int r = -1;
+ 
++	bzero(&vbt_cmd, sizeof(vbt_cmd));
++	bzero(&vbt_acl, sizeof(vbt_acl));
+ 	for (int i = 0; i < 480 && (!vince_smd_find("APPS_RIVA_BT_CMD", &vbt_cmd) || !vince_smd_find("APPS_RIVA_BT_ACL", &vbt_acl)); i++) {
+ 		vince_smd_sleep(250);
+ 	}
+ 	if (!vince_smd_find("APPS_RIVA_BT_CMD", &vbt_cmd) || !vince_smd_find("APPS_RIVA_BT_ACL", &vbt_acl)) {
+ 		printf("VINCE BT: no BT channels (Pronto not started by the shim?)\n");
+-		goto out;
++		return -1;
+ 	}
+ 	for (int i = 0; i < 20 && (r = vince_smd_open(&vbt_cmd)) != 0; i++) {
+ 		vince_smd_sleep(500);
+ 	}
+ 	if (r) {
+ 		printf("VINCE BT: BT_CMD open failed %d\n", r);
+-		goto out;
++		return -2;
+ 	}
+ 	r = -1;
+ 	for (int i = 0; i < 20 && (r = vince_smd_open(&vbt_acl)) != 0; i++) {
+@@ -436,6 +439,19 @@ vbt_thread(void *arg, wait_result_t w)
+ 	}
+ 	if (r) {
+ 		printf("VINCE BT: BT_ACL open failed %d\n", r);
++		return -3;
++	}
++	return 0;
++}
++
++static void
++vbt_thread(void *arg, wait_result_t w)
++{
++#pragma unused(arg, w)
++	uint8_t buf[MAXH4];
++	uint32_t generation = vince_pronto_generation;
++
++	if (vbt_channels()) {
+ 		goto out;
+ 	}
+ 	PE_parse_boot_argn("vincebtaddr", &vbt_addr_on, sizeof(vbt_addr_on));
+@@ -445,6 +461,21 @@ vbt_thread(void *arg, wait_result_t w)
+ 	for (;;) {
+ 		int n, busy = 0;
+ 
++		if (generation != vince_pronto_generation) {
++			/*
++			 * Pronto (Wi-Fi and Bluetooth) was restarted after a firmware crash: the channels are new. bluetoothd gives up
++			 * on the old controller and launchd starts it again, which then finds these.
++			 */
++			vbt_up = false;
++			vince_smd_sleep(1000);
++			generation = vince_pronto_generation;
++			n = vbt_channels();
++			printf("VINCE BT: channels after the Pronto restart: %d\n", n);
++			if (n) {
++				goto out;
++			}
++			vbt_up = true;
++		}
+ 		n = vince_smd_recv(&vbt_cmd, buf, sizeof(buf), 0);
+ 		if (n > 0) {
+ 			if (n >= 6 + 19 && buf[0] == 0x0e && buf[3] == 0x02 && buf[4] == 0x10 && buf[5] == 0x00) {
+diff --git a/bsd/dev/vince_smd.c b/bsd/dev/vince_smd.c
+--- a/bsd/dev/vince_smd.c
++++ b/bsd/dev/vince_smd.c
+@@ -1524,6 +1524,8 @@ vince_pronto_kernel_started(void)
+ 
+ /* for vince_wlan.c: restart the firmware ourselves (vincepronto=1); -1 when Pronto was not started by the kernel */
+ int vince_pronto_restart(void);
++/* counts Pronto restarts: the Bluetooth channels (vince_bt.c) have to be opened again after one */
++volatile uint32_t vince_pronto_generation;
+ 
+ int
+ vince_pronto_restart(void)
+@@ -1531,7 +1533,10 @@ vince_pronto_restart(void)
+ 	if (!vp_active) {
+ 		return -1;
+ 	}
+-	return vince_pronto_boot_ex(true) == 0 ? 0 : -2;
++	int r = vince_pronto_boot_ex(true) == 0 ? 0 : -2;
++
++	vince_pronto_generation++;
++	return r;
+ }
+ 
+ void
