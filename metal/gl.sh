@@ -24,3 +24,7 @@ sh scripts/gpu/build.sh
 for f in negronigl.dylib ngl_test; do xcrun strip -x out/gpu/$f; codesign -s - -f out/gpu/$f; done
 cp out/gpu/negronigl.dylib out/gpu/ngl_test out/gpu/NegroniGL.bundle/NegroniGL out/gpu/NegroniGL.bundle/Info.plist "$W/out/"
 cp out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_resource.c "$W/out/" || true
+# Safari's settings library (metal/gl_safari.m): Media Source Extensions on, as on iPads
+xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -O2 -Wall -framework Foundation \
+  -framework WebKit -install_name /usr/lib/vincesafari.dylib -o "$W/out/vincesafari.dylib" "$GITHUB_WORKSPACE/metal/gl_safari.m"
+codesign -s - -f "$W/out/vincesafari.dylib"
