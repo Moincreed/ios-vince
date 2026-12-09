@@ -1,0 +1,123 @@
+diff --git a/bsd/dev/vince_rootfix.c b/bsd/dev/vince_rootfix.c
+--- a/bsd/dev/vince_rootfix.c
++++ b/bsd/dev/vince_rootfix.c
+@@ -383,6 +383,7 @@ vf_package(void)
+  */
+ #define VF_ARC_APPS     (17ull * 2097152ull)    /* Apple's removable apps, lost when installd could not install them */
+ #define VF_ARC_SAFARI   (18ull * 2097152ull)    /* the App cryptex: Safari's daemons and settings */
++#define VF_ARC_USER     (22ull * 2097152ull)    /* sideloaded apps (tools/sideload.py): each new archive once */
+ #define VF_ARC_CHUNK    (1024u * 1024u)
+ 
+ struct vf_arc_head {
+@@ -706,6 +707,8 @@ vince_rootfix(void)
+ 		/* new apps in /Applications: the LaunchServices database once more */
+ 		int apps = vf_archive(VF_ARC_APPS, "/private/var/db/vince-apps");
+ 
++		apps |= vf_archive(VF_ARC_USER, "/private/var/db/vince-userapps");
++
+ 		if (!apps && vnode_lookup(once, 0, &vp, vfs_context_kernel()) == 0) {
+ 			vnode_put(vp);
+ 		} else if (e1 == 0 || apps) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -377,25 +377,51 @@ static int exec_extract_strings(struct image_params *imgp);
+ 
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ /* boot-arg vinceenv=PROGRAM:KEY=VALUE adds one environment variable to every exec of PROGRAM (a vnode name), e.g.
+- * vinceenv=bluetoothd:OS_ACTIVITY_DT_MODE=YES makes its os_log output appear on stderr (sweetnull= tees it). */
+-static char vince_env_name[32], vince_env_str[96];
++ * vinceenv=bluetoothd:OS_ACTIVITY_DT_MODE=YES makes its os_log output appear on stderr (sweetnull= tees it).
++ * vinceenv2= does the same for a second program; without it, Safari gets its settings library (metal/gl_safari.m),
++ * a library dyld skips when the file is missing. vinceenv2=- for none. */
++#define VINCE_ENVS 2
++static char vince_env_name[VINCE_ENVS][32], vince_env_str[VINCE_ENVS][96];
+ static int vince_env_parsed;
+ 
+ static void
+ vince_env_parse(void)
+ {
++	static const char *const args[VINCE_ENVS] = { "vinceenv", "vinceenv2" };
+ 	char arg[140];
+ 
++	for (int i = 0; i < VINCE_ENVS; i++) {
++		if (PE_parse_boot_argn(args[i], arg, sizeof(arg))) {
++			char *c = strchr(arg, ':');
++
++			if (c) {
++				*c = '\0';
++				strlcpy(vince_env_name[i], arg, sizeof(vince_env_name[i]));
++				strlcpy(vince_env_str[i], c + 1, sizeof(vince_env_str[i]));
++			}
++		} else if (i == 1) {
++			strlcpy(vince_env_name[i], "MobileSafari", sizeof(vince_env_name[i]));
++			strlcpy(vince_env_str[i], "DYLD_INSERT_LIBRARIES=/usr/lib/vincesafari.dylib", sizeof(vince_env_str[i]));
++		}
++	}
+ 	vince_env_parsed = 1;
+-	if (PE_parse_boot_argn("vinceenv", arg, sizeof(arg))) {
+-		char *c = strchr(arg, ':');
++}
++
++/* for sweet_amfi.c: 1 when a vinceenv boot-arg names this program, which then may use DYLD_ variables */
++int vince_env_program(const char *name);
+ 
+-		if (c) {
+-			*c = '\0';
+-			strlcpy(vince_env_name, arg, sizeof(vince_env_name));
+-			strlcpy(vince_env_str, c + 1, sizeof(vince_env_str));
++int
++vince_env_program(const char *name)
++{
++	if (!vince_env_parsed) {
++		vince_env_parse();
++	}
++	for (int i = 0; i < VINCE_ENVS; i++) {
++		if (vince_env_name[i][0] && strcmp(name, vince_env_name[i]) == 0) {
++			return 1;
+ 		}
+ 	}
++	return 0;
+ }
+ #endif
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result);
+@@ -5774,8 +5800,12 @@ exec_extract_strings(struct image_params *imgp)
+ 	if (!vince_env_parsed) {
+ 		vince_env_parse();
+ 	}
+-	if (vince_env_name[0] && imgp->ip_vp && imgp->ip_vp->v_name && strcmp(imgp->ip_vp->v_name, vince_env_name) == 0) {
+-		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(vince_env_str), UIO_SYSSPACE, TRUE);
++	for (int i = 0; i < VINCE_ENVS; i++) {
++		if (!vince_env_name[i][0] || !imgp->ip_vp || !imgp->ip_vp->v_name ||
++		    strcmp(imgp->ip_vp->v_name, vince_env_name[i]) != 0) {
++			continue;
++		}
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(vince_env_str[i]), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -400,8 +400,11 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 
+ /*
+  * dyld asks the policy "AMFI" (op 0x5a, {u64 in, u64 *out}) which DYLD_ variables it may use, and uses none without an
+- * answer. Only backboardd gets one: its graphics driver is an inserted library (vinceenv=backboardd:...).
++ * answer. Only the programs of the vinceenv boot-args get one (kern_exec.c): backboardd's graphics driver and Safari's
++ * settings library are inserted libraries.
+  */
++extern int vince_env_program(const char *name);
++
+ static int
+ vince_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ {
+@@ -412,7 +415,7 @@ vince_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ 		return ENOPOLICY;
+ 	}
+ 	proc_selfname(name, sizeof(name));
+-	if (strcmp(name, "backboardd") != 0) {
++	if (!vince_env_program(name)) {
+ 		return ENOPOLICY;
+ 	}
+ 	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
