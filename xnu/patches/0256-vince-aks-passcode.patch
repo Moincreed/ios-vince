@@ -39,7 +39,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	kAKSAssertConsume    = 101,     /* aks_assert_consume */
  };
  
-@@ -54,10 +62,220 @@
+@@ -54,10 +62,227 @@
  #define SWEET_AKS_SYSTEM_HANDLE 0
  
  /*
@@ -76,6 +76,13 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +	uint8_t hash[SHA256_DIGEST_LENGTH];
 +} sweet_aks;
 +static IOLock *sweet_aks_lock;
++static IOService *sweet_aks_service;
++/*
++ * Interest message for a lock state change: MobileKeyBag's MKBEventsRegister
++ * (keybagd, SpringBoard) listens on AppleKeyStore for 0xe3ffd00d and
++ * 0xe3ffd00f. Without it SpringBoard kept its "unlocked" state after a lock.
++ */
++#define SWEET_AKS_MSG_LOCK_STATE 0xe3ffd00d
 +
 +static void
 +sweet_aks_hash(const uint8_t *secret, uint32_t len, uint8_t out[SHA256_DIGEST_LENGTH])
@@ -263,15 +270,16 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  
  class AppleKeyStore : public IOService {
  	OSDeclareDefaultStructors(AppleKeyStore);
-@@ -74,6 +292,7 @@
+@@ -74,6 +299,8 @@
  	if (!IOService::start(provider)) {
  		return false;
  	}
 +	sweet_aks_lock = IOLockAlloc();
++	sweet_aks_service = this;
  	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
  	registerService();
  	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
-@@ -107,7 +326,13 @@
+@@ -107,7 +334,13 @@
  		if (len > args->structureOutputDescriptor->getLength()) {
  			return kIOReturnNoSpace;
  		}
@@ -285,7 +293,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->structureOutputDescriptorSize = len;
  		return kIOReturnSuccess;
  	}
-@@ -214,13 +439,19 @@
+@@ -214,13 +447,19 @@
  		const char *key;
  		uint8_t value;
  	} fields[] = {
@@ -307,13 +315,14 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	}
  	buf[0] = 0x31;
  	buf[1] = (uint8_t)(n - 2);
-@@ -247,13 +478,58 @@
+@@ -247,13 +486,59 @@
  	uint32_t out_struct = sweet_aks_struct_out_size(args);
  	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
  
 +	if (sweet_aks_lock != NULL) {
 +		IOLockLock(sweet_aks_lock);
 +	}
++	uint32_t state_before = sweet_aks_state_bits();
  	switch (selector) {
 -	case kAKSOpen:
 -	case kAKSUnloadBag:
@@ -369,7 +378,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	case kAKSAssertHold:
  	case kAKSAssertDrop:
  	case kAKSAssertConsume:
-@@ -266,6 +542,14 @@
+@@ -266,6 +551,14 @@
  			ret = kIOReturnBadArgument;
  			break;
  		}
@@ -384,7 +393,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->scalarOutput[0] = SWEET_AKS_SYSTEM_HANDLE;
  		args->scalarOutputCount = 1;
  		break;
-@@ -274,7 +558,7 @@
+@@ -274,7 +567,7 @@
  			ret = kIOReturnBadArgument;
  			break;
  		}
@@ -393,12 +402,17 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->scalarOutputCount = 1;
  		break;
  	case kAKSNotifyStateIsSet:
-@@ -299,6 +583,9 @@
+@@ -299,6 +592,14 @@
  		ret = kIOReturnUnsupported;
  		break;
  	}
++	uint32_t state_after = sweet_aks_state_bits();
 +	if (sweet_aks_lock != NULL) {
 +		IOLockUnlock(sweet_aks_lock);
++	}
++	if (state_after != state_before && sweet_aks_service != NULL) {
++		IOLog("SWEET AKS: lock state 0x%x -> 0x%x\n", state_before, state_after);
++		sweet_aks_service->messageClients(SWEET_AKS_MSG_LOCK_STATE);
 +	}
  
  	char name[32];
