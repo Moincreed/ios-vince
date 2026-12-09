@@ -10,7 +10,7 @@ start, which is past the 16 GiB iOS volume (the slot the kernel reads, VF_ARC_US
 if it is all zeros or holds an earlier archive.
 
 The apps must be decrypted (App Store copies are encrypted and cannot run) and have an arm64 (not only arm64e) build:
-the phone's Cortex-A53 cannot run arm64e code.
+the phone's Cortex-A53 cannot run arm64e code. Each program is signed again, ad hoc, with its own entitlements.
 """
 import hashlib
 import os
@@ -33,6 +33,88 @@ LC_ENCRYPTION_INFO_64 = 0x2c
 
 class Refused(Exception):
     pass
+
+
+def adhoc_sign(m, name):
+    """Sign a thin arm64 Mach-O again, ad hoc, keeping its identifier and entitlements.
+
+    A decrypted program keeps the App Store signature, whose page hashes are of the encrypted pages, so the kernel
+    would find most of its pages invalid. The new signature hashes the pages as they are now (SHA-256, 4 KiB pages)."""
+    ncmds, = struct.unpack('<I', m[16:20])
+    filetype, = struct.unpack('<I', m[12:16])
+    off = 32
+    sig = linkedit = text = None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack('<II', m[off:off + 8])
+        if cmd == 0x1d:
+            sig = off
+        elif cmd == 0x19:
+            seg = m[off + 8:off + 24].rstrip(b'\0')
+            if seg == b'__LINKEDIT':
+                linkedit = off
+            elif seg == b'__TEXT':
+                text = off
+        off += size
+    if sig is None:
+        print('  note: %s is not signed; left as it is' % name)
+        return m
+    if linkedit is None or text is None:
+        raise Refused('%s: no __TEXT or __LINKEDIT segment' % name)
+    dataoff, datasize = struct.unpack('<II', m[sig + 8:sig + 16])
+    if dataoff + datasize < len(m) - 16 or dataoff % 16:
+        raise Refused('%s: the signature is not at the end of the file' % name)
+    old = m[dataoff:dataoff + datasize]
+    ident, ents, der = name.encode(), b'', b''
+    if old[:4] == b'\xfa\xde\x0c\xc0':
+        count, = struct.unpack('>I', old[8:12])
+        for i in range(count):
+            t, o = struct.unpack('>II', old[12 + 8 * i:20 + 8 * i])
+            magic, ln = struct.unpack('>II', old[o:o + 8])
+            if magic == 0xfade0c02 and t == 0:
+                io, = struct.unpack('>I', old[o + 20:o + 24])
+                ident = old[o + io:old.index(b'\0', o + io)]
+            elif magic == 0xfade7171:
+                ents = old[o:o + ln]
+            elif magic == 0xfade7172:
+                der = old[o:o + ln]
+    reqs = struct.pack('>III', 0xfade0c01, 12, 0)
+    blobs = [(2, reqs)] + ([(5, ents)] if ents else []) + ([(7, der)] if der else [])
+    nspecial = 7 if der else 5 if ents else 2
+    npages = (dataoff + 4095) // 4096
+    ident_z = ident + b'\0'
+    hash_off = 88 + len(ident_z) + nspecial * 32
+    cd_len = hash_off + npages * 32
+    head_len = 12 + 8 * (1 + len(blobs))
+    total = head_len + cd_len + sum(len(b) for _, b in blobs)
+    new_size = (total + 15) & ~15
+    # the load commands first: they are in the first page, which is hashed too
+    h = bytearray(m[:dataoff])
+    struct.pack_into('<I', h, sig + 12, new_size)
+    le_fileoff, = struct.unpack('<Q', h[linkedit + 40:linkedit + 48])
+    le_vmsize, = struct.unpack('<Q', h[linkedit + 32:linkedit + 40])
+    le_filesize = dataoff + new_size - le_fileoff
+    struct.pack_into('<Q', h, linkedit + 48, le_filesize)
+    struct.pack_into('<Q', h, linkedit + 32, max(le_vmsize, (le_filesize + 0x3fff) & ~0x3fff))
+    h = bytes(h)
+    text_fileoff, text_filesize = struct.unpack('<QQ', h[text + 40:text + 56])
+    special = {i: bytes(32) for i in range(1, nspecial + 1)}
+    for t, b in blobs:
+        special[t] = hashlib.sha256(b).digest()
+    cd = struct.pack('>IIIIIIIIIBBBBIIIIQQQQ', 0xfade0c02, cd_len, 0x20400, 0x2, hash_off, 88, nspecial, npages,
+                     dataoff, 32, 2, 0, 12, 0, 0, 0, 0, 0, text_fileoff, text_filesize, 1 if filetype == 2 else 0)
+    assert len(cd) == 88
+    cd += ident_z + b''.join(special[i] for i in range(nspecial, 0, -1))
+    cd += b''.join(hashlib.sha256(h[p * 4096:min((p + 1) * 4096, dataoff)]).digest() for p in range(npages))
+    assert len(cd) == cd_len
+    index, body, at = b'', cd, head_len + cd_len
+    index += struct.pack('>II', 0, head_len)
+    for t, b in blobs:
+        index += struct.pack('>II', t, at)
+        body += b
+        at += len(b)
+    sb = struct.pack('>III', 0xfade0cc0, total, 1 + len(blobs)) + index + body
+    assert len(sb) == total
+    return h + sb.ljust(new_size, b'\0')
 
 
 def arm64_slice(data, name):
@@ -123,13 +205,13 @@ def build(inputs, out_path):
             macho = arm64_slice(data, rel)
             if macho is not None:
                 check_not_encrypted(macho, rel)
-                data, mode = macho, 0o755
+                data, mode = adhoc_sign(macho, rel), 0o755
                 programs += 1
             parts = rel.split('/')
             for i in range(1, len(parts)):
                 dirs.add(top + '/' + '/'.join(parts[:i]))
             entries.append((top + '/' + rel, data, mode))
-        print('  %d programs and libraries, all arm64, none encrypted' % programs)
+        print('  %d programs and libraries, all arm64, none encrypted, signed again' % programs)
         for d in dirs:
             entries.append((d, None, 0o755))
     # directories before what is in them
