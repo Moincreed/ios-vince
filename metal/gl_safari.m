@@ -90,6 +90,24 @@ vs_init(id self, SEL sel, CGRect frame, id config)
 
 	if (prefs != nil && class_respondsToSelector(object_getClass(prefs), set)) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, set, YES);
+		/*
+		 * The GPU process's Media Source player turns down every type here (even plain video/mp4). Media in the web
+		 * content process, as iOS 15 did it, uses the player that plays YouTube's 360p file today.
+		 */
+		for (NSString *list in @[@"_internalDebugFeatures", @"_experimentalFeatures", @"_features"]) {
+			SEL ls = sel_registerName(list.UTF8String), en = sel_registerName("_setEnabled:forFeature:");
+			NSArray *features = [[prefs class] respondsToSelector:ls] ? ((id (*)(id, SEL))objc_msgSend)([prefs class], ls) : nil;
+
+			for (id f in features) {
+				if ([f respondsToSelector:@selector(key)] && [[f valueForKey:@"key"] isEqual:@"UseGPUProcessForMediaEnabled"] &&
+				    [prefs respondsToSelector:en]) {
+					((void (*)(id, SEL, BOOL, id))objc_msgSend)(prefs, en, NO, f);
+					if (vs_done == 0) {
+						vs_log([[NSString stringWithFormat:@"media in the web process (from %@)", list] UTF8String]);
+					}
+				}
+			}
+		}
 		if (vs_done++ == 0) {
 			vs_log("Media Source Extensions on");
 		}
