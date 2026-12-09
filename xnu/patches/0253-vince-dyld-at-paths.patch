@@ -1,0 +1,34 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -400,23 +400,25 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 
+ /*
+  * dyld asks the policy "AMFI" (op 0x5a, {u64 in, u64 *out}) which DYLD_ variables it may use, and uses none without an
+- * answer. Only the programs of the vinceenv boot-args get one (kern_exec.c): backboardd's graphics driver and Safari's
+- * settings library are inserted libraries.
++ * answer. Every program may use @rpath, @executable_path and @loader_path (apps and app extensions find their own
++ * frameworks that way: without it Books' widgets and every sideloaded app stop at "security policy does not allow @ path
++ * expansion"). Only the programs of the vinceenv boot-args (kern_exec.c) may also use DYLD_ variables: backboardd's
++ * graphics driver and Safari's settings library are inserted libraries.
+  */
+ extern int vince_env_program(const char *name);
+ 
+ static int
+ vince_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ {
+-	uint64_t a[2], flags = 0x7b;    /* @paths, path variables, interposing, a library that fails to load is not fatal */
++	uint64_t a[2], flags = 0x9;     /* @paths, fallback paths */
+ 	char name[24] = "";
+ 
+ 	if (call != 0x5a) {
+ 		return ENOPOLICY;
+ 	}
+ 	proc_selfname(name, sizeof(name));
+-	if (!vince_env_program(name)) {
+-		return ENOPOLICY;
++	if (vince_env_program(name)) {
++		flags = 0x7b;           /* also path variables, interposing, a library that fails to load is not fatal */
+ 	}
+ 	if (copyin(arg, a, sizeof(a)) != 0 || a[1] == 0) {
+ 		return EFAULT;
