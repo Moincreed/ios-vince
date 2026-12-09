@@ -28,15 +28,18 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	kAKSGetDeviceState   = 17,
  	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
  	kAKSAssertHold       = 26,
-@@ -47,6 +51,7 @@
+@@ -47,6 +51,10 @@
  	kAKSUnloadSessionBags = 55,
  	kAKSNotifyStateSet   = 102,
  	kAKSNotifyStateIsSet = 103,
++	kAKSLockDeviceGrace  = 8,       /* MKBLockDevice */
++	kAKSLockDeviceNow    = 32,      /* MKBLockDeviceNow */
++	kAKSSetConfig        = 87,      /* keybagd after a passcode change, a 44 byte structure */
 +	kAKSSystemConfig     = 105,     /* keybagd, after a passcode change: handle and two values */
  	kAKSAssertConsume    = 101,     /* aks_assert_consume */
  };
  
-@@ -54,10 +59,209 @@
+@@ -54,10 +62,220 @@
  #define SWEET_AKS_SYSTEM_HANDLE 0
  
  /*
@@ -69,6 +72,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +static struct {
 +	bool    has_passcode;
 +	bool    locked;
++	bool    bag_loaded;     /* keybagd loaded (6), created (2) or set (5) the system bag this boot */
 +	uint8_t hash[SHA256_DIGEST_LENGTH];
 +} sweet_aks;
 +static IOLock *sweet_aks_lock;
@@ -103,6 +107,14 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +		return SWEET_AKS_MKB_DISABLED;
 +	}
 +	return sweet_aks.locked ? SWEET_AKS_MKB_LOCKED : SWEET_AKS_MKB_UNLOCKED;
++}
++
++static bool
++sweet_aks_caller_is(const char *name)
++{
++	char me[32];
++	proc_selfname(me, sizeof(me));
++	return strcmp(me, name) == 0;
 +}
 +
 +/* Copy a secret from the calling process (ptr, len scalars) and hash it. */
@@ -177,8 +189,10 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +		return kIOReturnBadArgument;
 +	}
 +	if (memcmp(b.magic, sweet_aks_magic, sizeof(b.magic)) != 0) {
-+		return kIOReturnBadArgument;
++		/* Not ours (an Apple bag from before): start without a passcode rather than fail the boot. */
++		bzero(&b, sizeof(b));
 +	}
++	sweet_aks.bag_loaded = true;
 +	sweet_aks.has_passcode = b.has_passcode != 0;
 +	memcpy(sweet_aks.hash, b.hash, sizeof(b.hash));
 +	sweet_aks.locked = sweet_aks.has_passcode;
@@ -249,7 +263,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  
  class AppleKeyStore : public IOService {
  	OSDeclareDefaultStructors(AppleKeyStore);
-@@ -74,6 +278,7 @@
+@@ -74,6 +292,7 @@
  	if (!IOService::start(provider)) {
  		return false;
  	}
@@ -257,7 +271,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
  	registerService();
  	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
-@@ -107,7 +312,13 @@
+@@ -107,7 +326,13 @@
  		if (len > args->structureOutputDescriptor->getLength()) {
  			return kIOReturnNoSpace;
  		}
@@ -271,7 +285,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->structureOutputDescriptorSize = len;
  		return kIOReturnSuccess;
  	}
-@@ -214,13 +425,19 @@
+@@ -214,13 +439,19 @@
  		const char *key;
  		uint8_t value;
  	} fields[] = {
@@ -293,7 +307,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	}
  	buf[0] = 0x31;
  	buf[1] = (uint8_t)(n - 2);
-@@ -247,13 +464,38 @@
+@@ -247,13 +478,58 @@
  	uint32_t out_struct = sweet_aks_struct_out_size(args);
  	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
  
@@ -329,13 +343,48 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +	case kAKSChangeSecret:
 +		ret = sweet_aks_change_secret(args);
 +		break;
++	case kAKSCreateBag:
++		sweet_aks.bag_loaded = true;
++		sweet_aks.has_passcode = false;
++		sweet_aks.locked = false;
++		if (out_scalars >= 1) {
++			args->scalarOutput[0] = SWEET_AKS_SYSTEM_HANDLE;
++			args->scalarOutputCount = 1;
++		} else {
++			args->scalarOutputCount = 0;
++		}
++		break;
++	case kAKSSetSystem:
++		sweet_aks.bag_loaded = true;
++		args->scalarOutputCount = 0;
++		break;
++	case kAKSLockDeviceGrace:
++	case kAKSLockDeviceNow:
++		args->scalarOutputCount = 0;
++		sweet_aks.locked = sweet_aks.has_passcode;
++		break;
++	case kAKSSetConfig:
 +	case kAKSOpen:
 +	case kAKSUnloadBag:
-+	case kAKSSetSystem:
  	case kAKSAssertHold:
  	case kAKSAssertDrop:
  	case kAKSAssertConsume:
-@@ -274,7 +516,7 @@
+@@ -266,6 +542,14 @@
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
++		/*
++		 * At boot keybagd --init loads /var/keybags/systembag.kb (load bag, 6), and with it the passcode, only
++		 * when there is no system bag yet; without the file it creates one (2).
++		 */
++		if (!sweet_aks.bag_loaded && sweet_aks_caller_is("keybagd")) {
++			ret = kIOReturnNotFound;
++			break;
++		}
+ 		args->scalarOutput[0] = SWEET_AKS_SYSTEM_HANDLE;
+ 		args->scalarOutputCount = 1;
+ 		break;
+@@ -274,7 +558,7 @@
  			ret = kIOReturnBadArgument;
  			break;
  		}
@@ -344,7 +393,7 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  		args->scalarOutputCount = 1;
  		break;
  	case kAKSNotifyStateIsSet:
-@@ -299,6 +541,9 @@
+@@ -299,6 +583,9 @@
  		ret = kIOReturnUnsupported;
  		break;
  	}
