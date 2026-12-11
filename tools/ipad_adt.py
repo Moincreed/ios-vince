@@ -60,8 +60,7 @@ def main():
 
     product, donor = child(root, 'product'), child(ipad, 'product')
     phandle = product.prop('AAPL,phandle')
-    # wifi-chipset stays this phone's (4357 from the iPhone X tree): with the iPad's '4355', bluetoothd exits with 1 a
-    # minute after it starts, over and over.
+    # wifi-chipset stays the one of the iPhone X tree this port runs Wi-Fi with (4357), not the iPad's 4355.
     keep = {k: v for k, f, v in product.props if k in ('wifi-chipset',)}
     # Placeholders are filled in by iBoot from the device's own storage: there is nothing to fill them with here.
     product.props = [('name', 0, b'product\0'), ('AAPL,phandle', 0, phandle)]
