@@ -1,0 +1,99 @@
+xnu: 0257 vince keep Wi-Fi association ordering after link teardown
+
+Restart Pronto after an established link ends, as before. Keep the
+successful post-association ordering for the next join. Only switch
+ordering after a join failure that requires a firmware restart.
+
+diff --git a/bsd/dev/vince_wlan.c b/bsd/dev/vince_wlan.c
+--- a/bsd/dev/vince_wlan.c
++++ b/bsd/dev/vince_wlan.c
+@@ -1183,8 +1183,13 @@
+ 	vif_a80211_event(4, &link, sizeof(link));      /* APPLE80211_M_LINK_CHANGED */
+ }
+ 
+-/* returns 1 when the firmware has to be restarted */
+-static int
++enum vui_assoc_result {
++	VUI_ASSOC_NO_RESTART,
++	VUI_ASSOC_RESTART_AFTER_FAILURE,
++	VUI_ASSOC_RESTART_AFTER_LINK_END,
++};
++
++static enum vui_assoc_result
+ vui_assoc(const struct vui_assoc *a, int stage)
+ {
+ 	static struct va_result ar;
+@@ -1221,7 +1226,7 @@
+ 		vui_set_state(VUI_S_INIT);
+ 		vui_set_result(9);
+ 		vif_a80211_event(9, NULL, 0);
+-		return 0;
++		return VUI_ASSOC_NO_RESTART;
+ 	}
+ 	ap = *hit;
+ 	printf("VINCE UI: associating with \"%s\" ch %u (%s)\n", ap.ssid, ap.ch, a->open ? "open" : a->has_pmk ? "PMK" : "passphrase");
+@@ -1236,10 +1241,10 @@
+ 		vui_set_state(VUI_S_INIT);
+ 		vui_set_result(dead ? 9 : 2);
+ 		if (dead) {
+-			return 1;
++			return VUI_ASSOC_RESTART_AFTER_FAILURE;
+ 		}
+ 		vif_a80211_event(9, NULL, 0);
+-		return 0;
++		return VUI_ASSOC_NO_RESTART;
+ 	}
+ 	if (!a->open) {
+ 		uint32_t pl = 0;
+@@ -1257,10 +1262,10 @@
+ 			vui_set_state(VUI_S_INIT);
+ 			vui_set_result(dead ? 9 : 21);
+ 			if (dead || (lr <= -2 && lr >= -5)) {
+-				return 1;
++				return VUI_ASSOC_RESTART_AFTER_FAILURE;
+ 			}
+ 			vif_a80211_event(9, NULL, 0);
+-			return 0;
++			return VUI_ASSOC_NO_RESTART;
+ 		}
+ 	}
+ 	(void)va_allow_multicast();
+@@ -1315,7 +1320,7 @@
+ 	 * each join starts like the boot one.
+ 	 */
+ 	(void)lr;
+-	return 1;
++	return VUI_ASSOC_RESTART_AFTER_LINK_END;
+ }
+ 
+ static void
+@@ -1409,17 +1414,18 @@
+ 		if (c == 1) {
+ 			vui_scan();
+ 		} else if (c == 2) {
+-			if (vui_assoc(&a, stage)) {
+-				/*
+-				 * 0205: WPA2 joins made the firmware assert at SET_LINK(POSTASSOC) when EAPOL message 1 arrived
+-				 * around it (open joins pass). The upstream notes disagree on sending the post-association
+-				 * request at once or after the AP's first frames: alternate 0 / 150 ms after each failed join.
+-				 */
+-				static int settle_alt;
+-				settle_alt ^= 1;
+-				va_set_settle(settle_alt);
+-				printf("VINCE UI: join failed; next join waits %d ms after the association answer\n",
+-				    settle_alt);
++			enum vui_assoc_result result = vui_assoc(&a, stage);
++
++			if (result == VUI_ASSOC_RESTART_AFTER_FAILURE) {
++				/* Retry with the other firmware ordering after a join failure that needs a restart. */
++				static bool postassoc_after_answer;
++
++				postassoc_after_answer = !postassoc_after_answer;
++				va_set_settle(postassoc_after_answer);
++				printf("VINCE UI: join failed; next join sets post-association state %s the association answer\n",
++				    postassoc_after_answer ? "after" : "before");
++			}
++			if (result != VUI_ASSOC_NO_RESTART) {
+ 				c = 8;
+ 			}
+ 		} else if (c == 4) {

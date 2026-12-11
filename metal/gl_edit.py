@@ -49,18 +49,6 @@ sub(N + 'log.c', '''		log_fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NOC
 ''')
 # The kernel waits for the GPU where that is needed (the display, the lock of a surface; xnu/patches 0245): no glFinish.
 sub(N + 'view.c', 'if (!ngl_drm_kernel_waits_for_gpu()) {', 'if (0) {')
-# The first picture uploads, and any that fail, in the log.
-sub(N + 'eagl.c', '''	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-	NGL_POST(301);
-''', '''	GLenum before = glGetError();
-	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-	GLenum after = glGetError();
-	static unsigned uploads, failed;
-	if ((pixels != NULL && uploads < 40 && ++uploads) || (after != GL_NO_ERROR && failed < 40 && ++failed)) {
-		ngl_log("negronigl: TexImage2D level %d %dx%d %#x/%#x/%#x data %d: error %#x (before %#x)", level, width, height,
-		    internalformat, format, type, pixels != NULL, after, before);
-	}
-''')
 sub(N + 'eagl.c', '''	return ngl_bind_surface(s, NGL_TGT((GLenum)target), (GLenum)format, (GLenum)type, plane, "texImageIOSurface");
 }
 
@@ -173,7 +161,12 @@ add_functions(char *src)
 		return src;
 	}
 	size_t pos = (size_t)(at - src);
-	src = insert_at(src, pos, vcm ? vcm_func : cm4_func);
+	if (vcm) {
+		src = insert_at(src, pos, vcm_func);
+	}
+	if (cm4) {
+		src = insert_at(src, pos, cm4_func);
+	}
 	if (!matrix) {
 		src = insert_at(src, pos, "uniform lowp vec4 color_matrix[5];\n");
 	}

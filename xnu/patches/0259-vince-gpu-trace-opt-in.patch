@@ -1,0 +1,57 @@
+xnu: make successful VinceGPU call logging opt-in
+
+Run 67 logged 1,084 successful buffer mappings and 400 GPU calls.
+Keep errors visible and let diagnostic boots request successful call
+and mapping logs with vincegputrace=1.
+
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -141,6 +141,7 @@
+ static uint32_t gGraveFirst, gGraveCount;
+ 
+ static IOLock *gGPULock = NULL;
++static bool gGPUTraceCalls;
+ 
+ /* ---------------- memory in one physical piece ---------------- */
+ 
+@@ -450,6 +451,9 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	int trace_calls = 0;
++	PE_parse_boot_argn("vincegputrace", &trace_calls, sizeof(trace_calls));
++	gGPUTraceCalls = trace_calls != 0;
+ 	setProperty(kIOUserClientClassKey, "VinceGPUUserClient");
+ 	setName("VinceGPU");
+ 	registerService();
+@@ -854,14 +858,15 @@
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
+-	printf("VinceGPU: map buffer %u -> 0x%x\n", (unsigned)type, ret);
++	if (gGPUTraceCalls || ret != kIOReturnSuccess) {
++		printf("VinceGPU: map buffer %u -> 0x%x\n", (unsigned)type, ret);
++	}
+ 	return ret;
+ }
+ 
+ /*
+- * 0212: every call of the first 400 (all clients together) goes to the console with its result, and so does every
+- * failed call after that, and every buffer mapping: launchd jobs' stdout is not on the console here, so this is how a
+- * user-space GPU test (vince-gputest) or Mesa is seen from the boot log.
++ * With vincegputrace=1, log the first 400 calls and every buffer mapping.
++ * Failed calls and mappings are always logged.
+  */
+ static uint32_t gGPUCalls;
+ 
+@@ -876,6 +881,9 @@
+ 	(void)target;
+ 	(void)reference;
+ 	ret = dispatchMethod(selector, args);
++	if (!gGPUTraceCalls && ret == kIOReturnSuccess) {
++		return ret;
++	}
+ 	n = OSIncrementAtomic((SInt32 *)&gGPUCalls);
+ 	if (n < 400 || ret != kIOReturnSuccess) {
+ 		char name[24] = "";
