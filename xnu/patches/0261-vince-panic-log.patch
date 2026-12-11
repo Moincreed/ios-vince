@@ -1,0 +1,142 @@
+xnu: 0261 vince panic text to the persistent log
+
+A panic stops the log thread, so the last second of the console and the panic itself were lost. First thing
+in a panic, put the panic text, the process and an unslid backtrace in the console ring and write the whole ring
+to the log area on eMMC.
+
+diff --git a/bsd/dev/vince_mmc.c b/bsd/dev/vince_mmc.c
+index e7d854f..92038fa 100644
+--- a/bsd/dev/vince_mmc.c
++++ b/bsd/dev/vince_mmc.c
+@@ -1064,6 +1064,7 @@ vince_mmc_init(void)
+ #define VLOG_RING       ((uint32_t)sizeof(vince_conlog))
+ #define VLOG_SECT       (VLOG_RING / SECTOR)
+ static uint64_t vlog_base;      /* partition-relative sector of the header */
++static bool vlog_on;           /* the log thread runs */
+ static uint32_t vlog_secs = 5;
+ static int vlog_chan;
+ 
+@@ -1149,10 +1150,54 @@ vince_log_start(void)
+ 		return;
+ 	}
+ 	if (kernel_thread_start(vince_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		vlog_on = true;
+ 		thread_deallocate(thread);
+ 	}
+ }
+ 
++/*
++ * osfmk/kern/debug.c, first thing in a panic: add the panic text to the console ring and write the whole ring to the
++ * log area now. Other CPUs still run; one of them may hold the MMC lock (the log thread, a disk I/O): wait up to 1 s
++ * for it, then write anyway (mmc_write_sectors resyncs the card after an error).
++ */
++void vince_log_panic(const char *text, size_t len);
++
++void
++vince_log_panic(const char *text, size_t len)
++{
++	uint64_t total = vince_conlog_pos;
++	bool locked = false;
++	int error = 0;
++
++	for (size_t i = 0; i < len; i++) {
++		vince_conlog[total++ & (VLOG_RING - 1)] = text[i];
++	}
++	vince_conlog_pos = total;
++	if (!vlog_on || !vm.ready || !vm.rw) {
++		return;
++	}
++	for (int i = 0; i < 1000 && !(locked = lck_mtx_try_lock(&vince_mmc_lock)); i++) {
++		delay(1000);
++	}
++	for (uint32_t sec = 0; sec < VLOG_SECT && !error; sec += MAX_SECTORS) {
++		uint32_t n = MIN(MAX_SECTORS, VLOG_SECT - sec);
++		memcpy(vince_mmc_bounce, vince_conlog + (uint64_t)sec * SECTOR, (size_t)n * SECTOR);
++		error = mmc_write_sectors(vlog_base + 1 + sec, n);
++	}
++	if (!error) {
++		struct vince_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = VLOG_RING, .total = total, .seq = 0xfffffffful,
++		};
++		bzero(vince_mmc_bounce, SECTOR);
++		memcpy(vince_mmc_bounce, &h, sizeof(h));
++		error = mmc_write_sectors(vlog_base, 1);
++	}
++	if (locked) {
++		lck_mtx_unlock(&vince_mmc_lock);
++	}
++}
++
+ /*
+  * Boot-arg mgreset=1: delete MobileGestalt's answer cache once the root volume is up, so libMobileGestalt rebuilds
+  * it from the current ADT (it keeps answering artwork/product keys from a cache made under an older /product node,
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 7eb747a..fce4271 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1064,6 +1064,54 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
+ }
+ #endif /* defined (__x86_64__) */
+ 
++#if defined(VINCE)
++#include <kern/backtrace.h>
++extern void vince_log_panic(const char *text, size_t len);     /* bsd/dev/vince_mmc.c */
++extern char *proc_name_address(void *);
++
++/*
++ * VINCE: the panic text, the panicking process and an unslid backtrace go to the console ring, and the ring at once
++ * to the persistent log on eMMC (the log thread never runs again after a panic; the watchdog resets the phone).
++ */
++static void
++vince_panic_copy(const char *fmt, va_list *args)
++{
++	static char text[2048];
++	static int once;
++	uintptr_t bt[24];
++	struct task *task = NULL;
++	struct proc *proc = NULL;
++	char name[33];
++	size_t n;
++	va_list copy;
++
++	if (once++) {
++		return;
++	}
++	n = (size_t)snprintf(text, sizeof(text), "\nVINCE PANIC (cpu %u): ", (unsigned)cpu_number());
++	va_copy(copy, *args);
++	n += (size_t)vsnprintf(text + n, sizeof(text) - n, fmt, copy);
++	va_end(copy);
++	n = MIN(n, sizeof(text) - 1);
++	if (panic_get_thread_proc_task(current_thread(), &task, &proc) && proc) {
++		bzero(name, sizeof(name));
++		if (ml_nofault_copy((vm_offset_t)proc_name_address(proc), (vm_offset_t)name, sizeof(name) - 1) == 0) {
++			name[0] = '?';
++		}
++		n += (size_t)snprintf(text + n, sizeof(text) - n, "\nVINCE PANIC: process %s", name);
++		n = MIN(n, sizeof(text) - 1);
++	}
++	unsigned int frames = backtrace(bt, sizeof(bt) / sizeof(bt[0]), NULL, NULL);
++	n += (size_t)snprintf(text + n, sizeof(text) - n, "\nVINCE PANIC: backtrace (unslid)");
++	for (unsigned int i = 0; i < frames && n < sizeof(text) - 24; i++) {
++		n += (size_t)snprintf(text + n, sizeof(text) - n, " 0x%lx", (unsigned long)(bt[i] - vm_kernel_slide));
++	}
++	n = MIN(n, sizeof(text) - 2);
++	text[n++] = '\n';
++	vince_log_panic(text, n);
++}
++#endif
++
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
+ void
+@@ -1076,6 +1124,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	/* No CPU/thread/debugger state is required for this first panic copy. */
+ 	sweet_early_panic(panic_format_str, panic_args);
+ #endif
++#if defined(VINCE)
++	vince_panic_copy(panic_format_str, panic_args);
++#endif
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
