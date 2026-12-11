@@ -138,3 +138,7 @@ for name, values in (
     put(p, data, 0o644 if name[0] == '.' else 0o600, MOBILE)
 put('/private/var/db/vince-prefs-1', b'1\n')
 put('/private/var/db/vince-prefs-2', b'1\n')
+
+# System keybag: the image's placeholder ({'KeyBagKeys': b'SWEET'}, 5 bytes) is refused by the key store (it wants
+# 44 bytes) and keybagd --init then reboots into recovery. A VINCEKB1 bag without a passcode.
+put('/private/var/keybags/systembag.kb', {'KeyBagKeys': b'VINCEKB1' + struct.pack('<I', 0) + bytes(32)}, 0o600)
