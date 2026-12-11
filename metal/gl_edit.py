@@ -49,18 +49,6 @@ sub(N + 'log.c', '''		log_fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NOC
 ''')
 # The kernel waits for the GPU where that is needed (the display, the lock of a surface; xnu/patches 0245): no glFinish.
 sub(N + 'view.c', 'if (!ngl_drm_kernel_waits_for_gpu()) {', 'if (0) {')
-# The first picture uploads, and any that fail, in the log.
-sub(N + 'eagl.c', '''	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-	NGL_POST(301);
-''', '''	GLenum before = glGetError();
-	glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-	GLenum after = glGetError();
-	static unsigned uploads, failed;
-	if ((pixels != NULL && uploads < 40 && ++uploads) || (after != GL_NO_ERROR && failed < 40 && ++failed)) {
-		ngl_log("negronigl: TexImage2D level %d %dx%d %#x/%#x/%#x data %d: error %#x (before %#x)", level, width, height,
-		    internalformat, format, type, pixels != NULL, after, before);
-	}
-''')
 sub(N + 'eagl.c', '''	return ngl_bind_surface(s, NGL_TGT((GLenum)target), (GLenum)format, (GLenum)type, plane, "texImageIOSurface");
 }
 
@@ -108,14 +96,33 @@ static void
 install_texfns(void)
 {
 	static const struct { uint8_t fn; const char *expr; } fns[] = {{0x2d, "ngl_vcm(color * s0)"}, {0x14, "ngl_cm4(s0)"}};
-	size_t len = 0;
+	/* QuartzCore in the arm64 shared caches of 20H392: tex_fragment_shaders, and create_shader's table of uniforms */
+	static const struct { uint8_t uuid[16]; size_t table, cases; } caches[] = {
+		{{0x8f, 0x97, 0x04, 0x52, 0xc9, 0xe3, 0x3e, 0x88, 0xb1, 0x14, 0xfe, 0xb1, 0x86, 0x4b, 0xc9, 0xe0},
+		    0x55b48a10, 0x855e1e4 - 0x11},      /* iPhone X */
+		{{0x9b, 0xec, 0x38, 0x0a, 0x3e, 0x28, 0x39, 0xa3, 0x83, 0xf7, 0xd8, 0xc8, 0x38, 0xa3, 0x56, 0xf9},
+		    0x557f8a10, 0x84de1e4 - 0x11},      /* iPad (5th generation) */
+	};
+	const size_t uuid_offset = 0x58;
+	const size_t table_entries = 0x2e;
+	size_t len = 0, table_offset = 0, cases_offset = 0;
 	const char *cache = _dyld_get_shared_cache_range(&len);
-	if (cache == NULL || len < 0x55b48a10) {
+	for (size_t i = 0; cache != NULL && len >= uuid_offset + 16 && i < sizeof(caches) / sizeof(caches[0]); i++) {
+		if (memcmp(cache + uuid_offset, caches[i].uuid, 16) == 0) {
+			table_offset = caches[i].table;
+			cases_offset = caches[i].cases;
+		}
+	}
+	if (table_offset == 0) {
+		ngl_log("negronigl: unfamiliar shared cache, skipping QuartzCore colour tables");
 		return;
 	}
-	/* 20H392 of the iPhone X: tex_fragment_shaders, and create_shader's table of the uniforms each function has (0: color_matrix) */
-	const char **table = (const char **)(cache + 0x55b48a10);
-	uint8_t *cases = (uint8_t *)(cache + 0x855e1e4 - 0x11);
+	if (len < table_offset + table_entries * sizeof(const char *) || len < cases_offset + table_entries) {
+		ngl_log("negronigl: shared cache does not contain the complete QuartzCore colour tables");
+		return;
+	}
+	const char **table = (const char **)(cache + table_offset);
+	uint8_t *cases = (uint8_t *)(cache + cases_offset);
 	if (memcmp(cases + 0x11, "\0\0\0\xde\0\0\0\xde\xde\x0f\x0f\xde", 12) != 0 || table[0x13] == NULL ||
 	    strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0) {
 		ngl_log("negronigl: not the QuartzCore known: no vibrant colours");
@@ -173,7 +180,12 @@ add_functions(char *src)
 		return src;
 	}
 	size_t pos = (size_t)(at - src);
-	src = insert_at(src, pos, vcm ? vcm_func : cm4_func);
+	if (vcm) {
+		src = insert_at(src, pos, vcm_func);
+	}
+	if (cm4) {
+		src = insert_at(src, pos, cm4_func);
+	}
 	if (!matrix) {
 		src = insert_at(src, pos, "uniform lowp vec4 color_matrix[5];\n");
 	}
