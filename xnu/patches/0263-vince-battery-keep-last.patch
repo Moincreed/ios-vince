@@ -1,0 +1,34 @@
+xnu: 0263 vince battery: keep the last reading over a failed one
+
+A torn or failed PMIC read published the "unknown" values (100 %, charger connected, full), so the status bar
+jumped to 100 % and charging with no cable for one poll. Keep the last good reading; the fallback only for a gauge
+never read or unreadable for three minutes.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index f0f3673..7b8a93e 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -235,11 +235,23 @@ SweetBattery::poll(void)
+ 	    !vince_pmic_read(0x212, 0x08, &bat) && (bat & 0x80) &&
+ 	    !vince_pmic_read(0x213, 0x10, &usb) && !vince_pmic_read(0x213, 0x0d, &inp) &&
+ 	    !vince_pmic_read(0x210, 0x0e, &sts) && !vince_pmic_read(0x210, 0x10, &crt);
++	/*
++	 * A torn or failed read happens now and then: keep what was shown. Publishing the "unknown" values each time made
++	 * the status bar flip to 100 % and charging with no cable. Only a gauge never read, or unreadable for three minutes (polls 30 s apart),
++	 * shows them.
++	 */
++	static bool good;
++	static unsigned bad;
+ 	if (!valid) {
++		if (good && ++bad < 6) {
++			return;
++		}
+ 		/* an unreadable or empty gauge must not become 0 % (the shutdown paths treat it as critical) */
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++	good = true;
++	bad = 0;
+ 	unsigned percent = s0 >= 255 ? 100u : ((unsigned)(s0 - 1) * 98u + 126u) / 253u + 1u;
+ 	bool external = (usb & 0x04u) && !(usb & 0x02u) && (inp & 0x38u);
+ 	unsigned type = (sts >> 1) & 3u;
