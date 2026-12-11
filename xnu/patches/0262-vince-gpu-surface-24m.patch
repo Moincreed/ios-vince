@@ -1,0 +1,18 @@
+xnu: 0262 vince GPU surfaces up to 24 MiB
+
+The iPad screen drawn at 768x1536 points (1536x3072 pixels, rows of 6144 bytes) needs 18 MiB surfaces; at
+16 MiB they were not given to the GPU and the screen stayed black.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 051ad88..f3e1422 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -768,7 +768,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				uint32_t arg = 0;
+ 				vincegl = PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) && arg != 0;
+ 			}
+-			if (vincegl && s->planeCount == 0 && s->allocSize <= (16u << 20)) {
++			if (vincegl && s->planeCount == 0 && s->allocSize <= (24u << 20)) {      /* 768x1536 pt @2x: 18 MiB */
+ 				pooled = vince_pool_alloc(0, s->allocSize, &pixels);
+ 				if (pooled == NULL && s->allocSize <= (256u << 10)) {
+ 					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
