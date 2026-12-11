@@ -60,9 +60,14 @@ def main():
 
     product, donor = child(root, 'product'), child(ipad, 'product')
     phandle = product.prop('AAPL,phandle')
+    # wifi-chipset stays this phone's (4357 from the iPhone X tree): with the iPad's '4355', bluetoothd exits with 1 a
+    # minute after it starts, over and over.
+    keep = {k: v for k, f, v in product.props if k in ('wifi-chipset',)}
     # Placeholders are filled in by iBoot from the device's own storage: there is nothing to fill them with here.
     product.props = [('name', 0, b'product\0'), ('AAPL,phandle', 0, phandle)]
     product.props += [(k, 0, v) for k, f, v in donor.props if not f and k not in ('name', 'AAPL,phandle')]
+    for k, v in keep.items():
+        put(product, k, v)
     put(product, 'artwork-scale-factor', u32(a.scale))
     # The donor's camera, facetime, maps and audio nodes are left out, as in the iPhone X tree of this port.
     product.children = []

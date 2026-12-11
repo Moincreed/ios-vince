@@ -1,0 +1,38 @@
+xnu: opt in to IOKit registry tracing on Vince
+
+Avoid process-name lookups and XML serialization during normal
+boot. Keep the existing sweetiolog argument for diagnostic boots.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2603,9 +2603,9 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_VINCE)
+ /*
+  * SWEET IOKit trace: registry and matching calls made by the processes
+- * named in boot-arg sweetiolog (comma separated, default "backboardd,SpringBoard";
+- * "-" turns it off) are printed as "IOK name: ...", at most 400 lines per
+- * boot, to find out what a daemon looks for before it gives up.
++ * named in the comma-separated sweetiolog boot argument are logged. Vince
++ * leaves tracing off by default. Sweet defaults to backboardd and SpringBoard.
++ * Set sweetiolog=- to disable tracing on either board.
+  */
+ static char sweet_iolog_names[128];
+ static int sweet_iolog_parsed;
+@@ -2616,11 +2616,15 @@
+ {
+ 	if (!sweet_iolog_parsed) {
+ 		if (!PE_parse_boot_argn("sweetiolog", sweet_iolog_names, sizeof(sweet_iolog_names))) {
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++			sweet_iolog_names[0] = '\0';
++#else
+ 			strlcpy(sweet_iolog_names, "backboardd,SpringBoard", sizeof(sweet_iolog_names));
++#endif
+ 		}
+ 		sweet_iolog_parsed = 1;
+ 	}
+-	if (sweet_iolog_lines >= 1200) {
++	if (sweet_iolog_names[0] == '\0' || strcmp(sweet_iolog_names, "-") == 0 || sweet_iolog_lines >= 1200) {
+ 		return false;
+ 	}
+ 	proc_selfname(name, (int)len);
