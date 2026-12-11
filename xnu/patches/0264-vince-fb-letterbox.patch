@@ -1,0 +1,166 @@
+xnu: 0264 vince show a canvas wider than 1:2 letterboxed
+
+A 3:4 iPad screen (768x1024 points) was stretched over the 1:2 panel and
+touch landed in the wrong place. Fit the width instead, with black bars above
+and below, in the CPU flush, the MDP pipe and the touch mapping. iPadOS has
+no keyboard for a 768x1536 screen, so a real iPad size is needed to type.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 346e3ab..b1e6a70 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -158,6 +158,7 @@ public:
+ 	 */
+ 	bool          fScaled;
+ 	uint32_t      fShadowW, fShadowH, fOutW, fBarX;
++	uint32_t      fOutH, fBarY;   /* a canvas wider than the panel's 1:2: fit the width, black bars above and below */
+ 	uint16_t     *fXMap, *fYMap;
+ 	void flushPanel(void);
+ 	uint8_t      *fRowDirty;        /* one per shadow row: changed since the last flushPanel(); NULL: flush them all */
+@@ -330,22 +331,35 @@ AppleCLCD::start(IOService *provider)
+ 		uint32_t outW = ((fLogicalW * fHeight + fLogicalH / 2) / fLogicalH + 4) & ~7u;
+ 		int fill = 0;
+ 		PE_parse_boot_argn("vincefb_fill", &fill, sizeof(fill));
+-		if (outW > fWidth || fill) {
++		uint32_t outH = fHeight;
++		if (outW > fWidth && !fill) {
++			/* wider than the panel (a 3:4 iPad screen): the whole width, the height kept in proportion */
++			outW = fWidth & ~7u;
++			outH = ((fLogicalH * fWidth + fLogicalW / 2) / fLogicalW) & ~1u;
++			if (outH > fHeight) {
++				outH = fHeight;
++			}
++		} else if (outW > fWidth || fill) {
+ 			/* vincefb_fill=1: the whole panel width, no bars (the picture about 8% wider than tall) */
+ 			outW = fWidth & ~7u;
+ 		}
+ 		fXMap = (uint16_t *)IOMalloc(outW * sizeof(uint16_t));
+ 		fYMap = (uint16_t *)IOMalloc(fHeight * sizeof(uint16_t));
+ 		if (fXMap != NULL && fYMap != NULL) {
++			uint32_t barY = (fHeight - outH) / 2;
+ 			for (uint32_t x = 0; x < outW; x++) {
+ 				fXMap[x] = (uint16_t)(((2 * x + 1) * fLogicalW) / (2 * outW));
+ 			}
+ 			for (uint32_t y = 0; y < fHeight; y++) {
+-				fYMap[y] = (uint16_t)(((2 * y + 1) * fLogicalH) / (2 * fHeight));
++				/* 0xffff: a bar row, black */
++				fYMap[y] = y < barY || y >= barY + outH ? 0xffff :
++				    (uint16_t)(((2 * (y - barY) + 1) * fLogicalH) / (2 * outH));
+ 			}
+ 			fScaled = true;
+ 			fOutW = outW;
++			fOutH = outH;
+ 			fBarX = (fWidth - outW) / 2;
++			fBarY = barY;
+ 			fShadowW = fLogicalW;
+ 			fShadowH = fLogicalH;
+ 			fRowBytes = fShadowW * 4;
+@@ -859,13 +873,13 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 		uint32_t w = fShadowW, h = fShadowH, v = MDP_VIG0;
+ 
+ 		if (sweet_fb_swap_count < 1000) {
+-			IOLog("VINCE MDP: showing surface %u at 0x%llx, %ux%u -> %ux%u\n", id, pa, w, h, fOutW, fHeight);
++			IOLog("VINCE MDP: showing surface %u at 0x%llx, %ux%u -> %ux%u\n", id, pa, w, h, fOutW, fOutH);
+ 		}
+ 		MDP_R(v + 0x00) = h << 16 | w;
+ 		MDP_R(v + 0x04) = h << 16 | s->bytesPerRow / 4;
+ 		MDP_R(v + 0x08) = 0;
+-		MDP_R(v + 0x0c) = fHeight << 16 | fOutW;
+-		MDP_R(v + 0x10) = fBarX;
++		MDP_R(v + 0x0c) = fOutH << 16 | fOutW;
++		MDP_R(v + 0x10) = fBarY << 16 | fBarX;
+ 		MDP_R(v + 0x28) = 0;
+ 		MDP_R(v + 0x30) = 0x000236ffu;          /* 4 bytes a pixel: B, G, R, not used */
+ 		MDP_R(v + 0x34) = 0x03020001u;
+@@ -877,7 +891,7 @@ AppleCLCD::mdpFlip(const uint8_t *rec)
+ 			MDP_R(v + 0x104 + 16 * c) = 1u << 16;
+ 			MDP_R(v + 0x108 + 16 * c) = (h + 1) << 16 | (w + 1);
+ 		}
+-		uint32_t px = (uint32_t)(((uint64_t)w << 21) / fOutW), py = (uint32_t)(((uint64_t)h << 21) / fHeight);
++		uint32_t px = (uint32_t)(((uint64_t)w << 21) / fOutW), py = (uint32_t)(((uint64_t)h << 21) / fOutH);
+ 		MDP_R(v + 0x200) = 0;                   /* no colour conversion */
+ 		MDP_R(v + 0x210) = px;
+ 		MDP_R(v + 0x214) = py;
+@@ -1038,6 +1052,13 @@ AppleCLCD::flushPanel(void)
+ 		/* nearest sample of the logical display per panel pixel; bars rewritten each time (240 bytes a row) */
+ 		uint32_t barBytes = fBarX * 3, endBytes = (fBarX + fOutW) * 3;
+ 		for (uint32_t y = 0; y < fHeight; y++) {
++			if (fYMap[y] == 0xffff) {
++				volatile uint32_t *bar = (volatile uint32_t *)(fPanel + (uint64_t)y * fPanelRowBytes);
++				for (uint32_t i = 0; i < fWidth * 3 / 4; i++) {
++					bar[i] = 0;
++				}
++				continue;
++			}
+ 			if (fRowDirty != NULL && !fRowDirty[fYMap[y]]) {
+ 				continue;
+ 			}
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 624ea88..df5b60a 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -375,6 +375,7 @@ private:
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	int fMinX, fMaxX;       /* panel columns that show the display (VINCE scale-to-fit: the bars are outside) */
++	int fMinY, fMaxY;       /* panel rows that show it (bars above and below for a canvas wider than 1:2) */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -454,23 +455,35 @@ SweetHIDTouch::start(IOService *provider)
+ 	fOffY = (fLogicalH - SWEET_TOUCH_PANEL_H) / 2;
+ 	fMinX = 0;
+ 	fMaxX = 1079;
++	fMinY = 0;
++	fMaxY = SWEET_TOUCH_PANEL_H - 1;
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ 	int crop = 0;
+ 	PE_parse_boot_argn("vincefb_crop", &crop, sizeof(crop));
+ 	if (!native && !crop) {
+ 		/* SweetFramebuffer.cpp shows 1125x2436 scaled into 1000x2160 at column 40: undo exactly that */
+ 		int outW = ((lw * SWEET_TOUCH_PANEL_H + lh / 2) / lh + 4) & ~7;
++		int outH = SWEET_TOUCH_PANEL_H;
+ 		int fill = 0;
+ 		PE_parse_boot_argn("vincefb_fill", &fill, sizeof(fill));
+-		if (fill) {
++		if (outW > 1080 && !fill) {
++			/* as SweetFramebuffer.cpp: the whole width, bars above and below */
++			outW = 1080;
++			outH = ((lh * 1080 + lw / 2) / lw) & ~1;
++			if (outH > SWEET_TOUCH_PANEL_H) {
++				outH = SWEET_TOUCH_PANEL_H;
++			}
++		} else if (fill) {
+ 			outW = 1080;
+ 		}
+ 		fMinX = (1080 - outW) / 2;
+ 		fMaxX = fMinX + outW - 1;
+ 		fOffX = -fMinX;
+ 		fLogicalW = outW;
+-		fOffY = 0;
+-		fLogicalH = SWEET_TOUCH_PANEL_H;
++		fMinY = (SWEET_TOUCH_PANEL_H - outH) / 2;
++		fMaxY = fMinY + outH - 1;
++		fOffY = -fMinY;
++		fLogicalH = outH;
+ 	}
+ #endif
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+@@ -494,7 +507,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	x = x < fMinX ? fMinX : (x > fMaxX ? fMaxX : x);
+-	y = y < 0 ? 0 : (y > SWEET_TOUCH_PANEL_H - 1 ? SWEET_TOUCH_PANEL_H - 1 : y);
++	y = y < fMinY ? fMinY : (y > fMaxY ? fMaxY : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -508,7 +521,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	}
+ 	if (!was && down) {
+ 		fEdge[finger] = x < fMinX + SWEET_TOUCH_EDGE_PX || x > fMaxX - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > SWEET_TOUCH_PANEL_H - 1 - SWEET_TOUCH_EDGE_PX;
++		    y < fMinY + SWEET_TOUCH_EDGE_PX || y > fMaxY - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
