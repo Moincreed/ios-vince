@@ -1,0 +1,20 @@
+xnu: 0267 vince keep two-plane surfaces out of the GPU area again
+
+With 0265 putting video frames in the GPU area, the iPad screen stopped
+updating after the search pull-down and Safari pages crashed in JavaScript.
+Keep the 384 MB area, but only for one-plane surfaces as before.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7bf8763..f3e1422 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -768,8 +768,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				uint32_t arg = 0;
+ 				vincegl = PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) && arg != 0;
+ 			}
+-			/* video frames (two planes, 420v/420f) too: the GPU reads them for the picture */
+-			if (vincegl && s->allocSize <= (24u << 20)) {      /* 768x1536 pt @2x: 18 MiB */
++			if (vincegl && s->planeCount == 0 && s->allocSize <= (24u << 20)) {      /* 768x1536 pt @2x: 18 MiB */
+ 				pooled = vince_pool_alloc(0, s->allocSize, &pixels);
+ 				if (pooled == NULL && s->allocSize <= (256u << 10)) {
+ 					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
