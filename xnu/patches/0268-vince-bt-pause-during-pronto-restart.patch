@@ -1,0 +1,64 @@
+xnu: 0268 vince pause Bluetooth while Pronto restarts
+
+After a Pronto firmware crash, bluetoothd started again while the firmware
+was still calibrating and its HCI reset went into the old channel. The new
+channel then answered every command with garbage and bluetoothd quit every
+minute. Hold everything from bluetoothd from the moment the Wi-Fi code
+restarts Pronto until the new channels are open, and let bluetoothd wait
+up to 30 s for them.
+
+diff --git a/bsd/dev/vince_bt.c b/bsd/dev/vince_bt.c
+index 8d45f06..1ccbd05 100644
+--- a/bsd/dev/vince_bt.c
++++ b/bsd/dev/vince_bt.c
+@@ -412,6 +412,21 @@ vbt_set_address(uint8_t *buf, uint32_t bufsz)
+ 
+ extern volatile uint32_t vince_pronto_generation;
+ 
++/*
++ * 0268: vince_wlan.c calls this just before it restarts Pronto. Until the thread below has the new channels open, nothing
++ * from bluetoothd may reach the old ones: a command written there (bluetoothd starts again while the firmware calibrates)
++ * left the new channel's read and write positions apart, and every later answer was garbage, so bluetoothd quit for good.
++ */
++void vince_bt_pronto_down(void);
++void
++vince_bt_pronto_down(void)
++{
++	if (vbt_up) {
++		vbt_up = false;
++		printf("VINCE BT: Pronto restarting, Bluetooth paused\n");
++	}
++}
++
+ /* find and open the two channels; 0 ok */
+ static int
+ vbt_channels(void)
+@@ -541,7 +556,7 @@ vince_bt_pipe_count(int p)
+ int
+ vince_bt_hci_open(void)
+ {
+-	for (int i = 0; i < 200 && !vbt_up; i++) {
++	for (int i = 0; i < 600 && !vbt_up; i++) {      /* 0268: up to 30 s, a Pronto restart takes about 10 */
+ 		vince_smd_sleep(50);
+ 	}
+ 	if (!vbt_up) {
+diff --git a/bsd/dev/vince_wlan.c b/bsd/dev/vince_wlan.c
+index ae26dd0..f488038 100644
+--- a/bsd/dev/vince_wlan.c
++++ b/bsd/dev/vince_wlan.c
+@@ -696,6 +696,7 @@ vw_crash_log(void)
+ }
+ 
+ extern int vince_pronto_restart(void);          /* vince_smd.c (0203) */
++extern void vince_bt_pronto_down(void);         /* vince_bt.c (0268) */
+ extern bool vince_pronto_kernel_started(void);
+ 
+ /* ask the shim (CPU1 monitor) to restart Pronto; 0 when the firmware is back up with the WCNSS_CTRL handshake done */
+@@ -715,6 +716,7 @@ vw_restart_pronto(void)
+ 			va_reset();
+ 			vwpa_stop();
+ 			vn_link_reset();
++			vince_bt_pronto_down();
+ 			int rr = vince_pronto_restart();
+ 			printf("VINCE WLAN: kernel restart of Pronto: %d\n", rr);
+ 			return rr;
