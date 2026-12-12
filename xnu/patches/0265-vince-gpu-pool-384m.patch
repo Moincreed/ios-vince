@@ -1,0 +1,46 @@
+xnu: 0265 vince larger GPU surface area, video frames in it
+
+On the 768x1024-point iPad screen the 192 MB area for GPU surfaces ran out
+("area 0 has no 3812 KB left"): Safari pages and videos showed black. Make
+it 384 MB (boot-arg vincepool=MB), and put two-plane video frames there too.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index f3e1422..7bf8763 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -768,7 +768,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				uint32_t arg = 0;
+ 				vincegl = PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) && arg != 0;
+ 			}
+-			if (vincegl && s->planeCount == 0 && s->allocSize <= (24u << 20)) {      /* 768x1536 pt @2x: 18 MiB */
++			/* video frames (two planes, 420v/420f) too: the GPU reads them for the picture */
++			if (vincegl && s->allocSize <= (24u << 20)) {      /* 768x1536 pt @2x: 18 MiB */
+ 				pooled = vince_pool_alloc(0, s->allocSize, &pixels);
+ 				if (pooled == NULL && s->allocSize <= (256u << 10)) {
+ 					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+index 991a19f..2c43e1a 100644
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -189,12 +189,20 @@ VincePoolMemory::free(void)
+ static void
+ vince_pool_start(void)
+ {
+-	static const uint32_t megabytes[2] = { 192, 128 };
++	/*
++	 * Area 0 holds every IOSurface the GPU draws into or reads. A 768x1024-point iPad screen takes 12 MB a surface, and
++	 * Safari's tiles and video frames come on top: 192 MB ran out, and what did not fit showed black. Boot-arg
++	 * vincepool=MB sets it (default 384).
++	 */
++	uint32_t megabytes[2] = { 384, 128 };
+ 	uint32_t arg = 0;
+ 
+ 	if (!PE_parse_boot_argn("vincegl", &arg, sizeof(arg)) || arg == 0) {
+ 		return;
+ 	}
++	if (PE_parse_boot_argn("vincepool", &arg, sizeof(arg)) && arg >= 64 && arg <= 1024) {
++		megabytes[0] = arg & ~31u;
++	}
+ 	gPoolLock = IOLockAlloc();
+ 	for (uint32_t p = 0; p < 2 && gPoolLock != NULL; p++) {
+ 		for (uint32_t mb = megabytes[p]; mb >= 32 && gPools[p].memory == NULL; mb -= 32) {
