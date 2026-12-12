@@ -1,0 +1,34 @@
+xnu: 0266 vince boot-arg vincebtlog=N for the Bluetooth packet log
+
+The first 300 packets are used up by the start of bluetoothd, so a pairing
+later on was not in the log.
+
+diff --git a/bsd/dev/vince_bt.c b/bsd/dev/vince_bt.c
+index 361be21..8d45f06 100644
+--- a/bsd/dev/vince_bt.c
++++ b/bsd/dev/vince_bt.c
+@@ -49,6 +49,7 @@ static struct vsmd_ch vbt_cmd, vbt_acl;
+ static bool vbt_up;
+ static int vbt_opens;
+ static int vbt_logged;
++static int vbt_logmax = LOGMAX;        /* boot-arg vincebtlog=N: log N packets (to follow a pairing) */
+ static struct termios vbt_tios;
+ static int vbt_major = -1;
+ 
+@@ -62,7 +63,7 @@ vbt_log(const char *what, const uint8_t *p, uint32_t n)
+ 	char s[3 * 24 + 1];
+ 	uint32_t k = n < 24 ? n : 24;
+ 
+-	if (vbt_logged >= LOGMAX) {
++	if (vbt_logged >= vbt_logmax) {
+ 		return;
+ 	}
+ 	vbt_logged++;
+@@ -455,6 +456,7 @@ vbt_thread(void *arg, wait_result_t w)
+ 		goto out;
+ 	}
+ 	PE_parse_boot_argn("vincebtaddr", &vbt_addr_on, sizeof(vbt_addr_on));
++	PE_parse_boot_argn("vincebtlog", &vbt_logmax, sizeof(vbt_logmax));
+ 	vbt_up = true;
+ 	printf("VINCE BT: controller channels open\n");
+ 	printf("VINCE BT: IOKit services: %d\n", vince_bt_iokit_publish());
