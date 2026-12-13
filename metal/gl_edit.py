@@ -487,54 +487,46 @@ for f, call in (('DrawArrays', 'glDrawArrays(mode, first, count);'), ('DrawEleme
 	}
 ''')
 # Hidden drawing: CoreAnimation draws every layer from the back to the front, also those that an opaque layer covers later
-# (under a video: 5 solid rectangles, the page and 6 more layers, 50 ms of 100). When an opaque rectangle covers all that the
-# current job has drawn, the job's draws are dropped before the GPU sees them. The file /private/var/db/negronigl/no_drop
+# (under a video: 5 solid rectangles, the page and 6 more layers, 50 ms of 100). When an opaque rectangle is drawn, earlier
+# draws of the same job that lie inside it become NOPs before the GPU sees them. The file /private/var/db/negronigl/no_drop
 # turns it off.
-FB = glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_batch.c')[0]
-sub(FB, '''/* Get per-batch prologue */
-''', '''/* negronigl: forget the job's draws so far, if they are exactly 'draws' and nothing but draws */
-bool ngl_batch_drop(struct fd_batch *batch, unsigned draws);
-bool
-ngl_batch_drop(struct fd_batch *batch, unsigned draws)
-{
-   struct fd_batch_subpass *subpass = batch->subpass;
-
-   if (batch->nondraw || batch->flushed || batch->cleared || batch->prologue || batch->samples.size ||
-       batch->num_draws != draws || subpass->num_draws != draws || !FD_DBG(SYSMEM))
-      return false;
-   fd_ringbuffer_del(subpass->draw);
-   subpass->draw = alloc_ring(batch, 0x100000, 0);
-   fd_ringbuffer_del(batch->draw);
-   batch->draw = fd_ringbuffer_ref(subpass->draw);
-   util_dynarray_clear(&batch->draw_patches);
-   util_dynarray_clear(&batch->fb_read_patches);
-   batch->num_draws = subpass->num_draws = 0;
-   batch->cost = 0;
-   fd_reset_wfi(batch);
-   return true;
-}
-
-/* Get per-batch prologue */
+sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0], '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
+''', '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
+   if (ring == batch->draw) {
+      /* negronigl: where the draw is, so that it can be taken back */
+      ngl_draw_count++;
+      ngl_draw.at = ring->cur - 1;
+      ngl_draw.words = idx_buffer ? 7 : 3;
+      ngl_draw.batch = batch->seqno;
+   }
 ''')
+sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0], '''static inline void
+fd5_draw(struct fd_batch *batch,''', '''struct ngl_draw {
+   uint32_t *at;
+   uint32_t words, batch;
+};
+extern struct ngl_draw ngl_draw, ngl_hide[64];
+extern unsigned ngl_draw_count, ngl_hide_count;
+
+static inline void
+fd5_draw(struct fd_batch *batch,''')
 sub(G5, '''   static int job = -1;
    struct fd_context *ctx = fd_context(pctx);
 ''', '''   static int job = -1;
    struct fd_context *ctx = fd_context(pctx);
 
-   if (ngl_drop_want) {
-      ngl_drop_done = ctx->batch && ngl_batch_drop(ctx->batch, ngl_drop_want);
-      ngl_drop_want = 0;
-      if (ngl_drop_done)
-         fd_context_all_dirty(ctx);
+   if (ngl_hide_count) {
+      for (unsigned i = 0; i < ngl_hide_count; i++) {
+         if (ctx->batch && !ctx->batch->flushed && ctx->batch->seqno == ngl_hide[i].batch)
+            *ngl_hide[i].at = pm4_pkt7_hdr(CP_NOP, ngl_hide[i].words);
+      }
+      ngl_hide_count = 0;
       return;
    }
 ''')
 sub(G5, '''static void
-fd5_texture_barrier(''', '''extern unsigned ngl_drop_want;
-extern bool ngl_drop_done;
-unsigned ngl_drop_want;
-bool ngl_drop_done;
-extern bool ngl_batch_drop(struct fd_batch *batch, unsigned draws);
+fd5_texture_barrier(''', '''struct ngl_draw ngl_draw, ngl_hide[64];
+unsigned ngl_draw_count, ngl_hide_count;
 
 static void
 fd5_texture_barrier(''')
@@ -546,10 +538,16 @@ sub(N + 'eagl.c', '''	draw_trace(prog, fbt, barrier ?''', '''	st->reads_target =
 sub(N + 'negronigl.h', '''	uint8_t pos_known[NGL_NAMES];''', '''	bool reads_target;                       /* the draw to come reads what it draws on */
 	uint8_t pos_known[NGL_NAMES];''')
 sub(N + 'eagl.c', '''void
-ngl_h_DrawArrays(void *rctx,''', r'''/* what the current job has drawn: the rectangle around it (clip space), and the number of draws */
-static struct { GLint fb; unsigned draws; float r[4]; bool all; } pass = {.fb = -1};
-extern unsigned ngl_drop_want;
-extern bool ngl_drop_done;
+ngl_h_DrawArrays(void *rctx,''', r'''/* a draw's place in the job that is being made (Mesa, a5xx/fd5_draw.h) */
+struct ngl_draw { uint32_t *at; uint32_t words, batch; };
+extern struct ngl_draw ngl_draw, ngl_hide[64];
+extern unsigned ngl_draw_count, ngl_hide_count;
+/* what has been drawn on the current target, and the rectangles around it (clip space) */
+static struct { struct ngl_draw d; float r[4]; } drawn[64];
+static unsigned drawn_n, drawn_count;
+static GLint drawn_fb = -1;
+static float drawn_r[4];
+static bool drawn_known;
 
 /* memory of a buffer object or of the program */
 static const uint8_t *
@@ -653,58 +651,63 @@ draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum t
 	return true;
 }
 
-/* before a draw */
+/* before a draw: earlier ones that it covers are taken out of the job */
 static void
 hidden_draws(struct ngl_state *st, GLenum mode, GLint first, GLsizei count, GLenum type, const void *indices)
 {
 	static int off = -1;
 	GLint prog = 0, fb = 0;
-	float r[4];
+	float *r = drawn_r;
 	bool full = false;
+	unsigned hidden = 0;
 	if (off < 0) off = access(NGL_GATE_DIR "/no_drop", F_OK) == 0;
 	if (off) return;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
-	if (fb != pass.fb) {
-		pass.fb = fb;
-		pass.draws = 0;
-		pass.all = false;
+	if (fb != drawn_fb || st->reads_target) {
+		drawn_fb = fb;
+		drawn_n = 0;
 	}
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-	bool known = draw_rect(st, prog, first, count, type, indices, r, &full);
-	if (known) {
-		for (int i = 0; i < 4; i++) r[i] = r[i] < -1 ? -1 : r[i] > 1 ? 1 : r[i];
-	}
-	if (ngl_prof_tracing) {
-		ngl_prof_draw("  rect %s %d %d %d %d", full ? "full" : known ? "bounds" : "?", known ? (int)(r[0] * 10000) : 0,
-		    known ? (int)(r[1] * 10000) : 0, known ? (int)(r[2] * 10000) : 0, known ? (int)(r[3] * 10000) : 0);
-	}
-	const float e = 0.0001f;
-	if (full && !pass.all && pass.draws > 0 && !st->reads_target && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_SCISSOR_TEST) &&
+	drawn_known = draw_rect(st, prog, first, count, type, indices, r, &full);
+	drawn_count = ngl_draw_count;
+	for (int i = 0; i < 4 && drawn_known; i++) r[i] = r[i] < -1 ? -1 : r[i] > 1 ? 1 : r[i];
+	if (full && drawn_n > 0 && !st->reads_target && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_SCISSOR_TEST) &&
 	    !glIsEnabled(GL_STENCIL_TEST) && !glIsEnabled(GL_DEPTH_TEST) &&
-	    ((mode == GL_TRIANGLES && count == 6) || ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4)) &&
-	    r[0] <= pass.r[0] + e && r[1] <= pass.r[1] + e && r[2] >= pass.r[2] - e && r[3] >= pass.r[3] - e) {
+	    ((mode == GL_TRIANGLES && count == 6) || ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4))) {
+		const float e = 0.0001f;
 		GLboolean mask[4] = {0};
+		unsigned keep = 0;
 		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-		if (mask[0] && mask[1] && mask[2] && mask[3]) {
-			ngl_drop_done = false;
-			ngl_drop_want = pass.draws;
+		for (unsigned i = 0; i < drawn_n && mask[0] && mask[1] && mask[2] && mask[3]; i++) {
+			const float *d = drawn[i].r;
+			if (r[0] <= d[0] + e && r[1] <= d[1] + e && r[2] >= d[2] - e && r[3] >= d[3] - e) {
+				ngl_hide[hidden++] = drawn[i].d;
+			} else {
+				drawn[keep++] = drawn[i];
+			}
+		}
+		if (hidden != 0) {
+			drawn_n = keep;
+			ngl_hide_count = hidden;
 			glTextureBarrierNV();
-			ngl_drop_want = 0;
-			ngl_prof_add(ngl_drop_done ? 21 : 22, 0, (uint64_t)pass.draws * 1024);
-			if (ngl_drop_done) pass.draws = 0;
+			ngl_hide_count = 0;
+			ngl_prof_add(21, 0, (uint64_t)hidden * 1024);
 		}
 	}
-	if (!known) {
-		pass.all = true;
-	} else if (pass.draws == 0) {
-		memcpy(pass.r, r, sizeof(r));
-	} else {
-		pass.r[0] = r[0] < pass.r[0] ? r[0] : pass.r[0];
-		pass.r[1] = r[1] < pass.r[1] ? r[1] : pass.r[1];
-		pass.r[2] = r[2] > pass.r[2] ? r[2] : pass.r[2];
-		pass.r[3] = r[3] > pass.r[3] ? r[3] : pass.r[3];
+	if (ngl_prof_tracing) {
+		ngl_prof_draw("  rect %s %d %d %d %d hides %u", full ? "full" : drawn_known ? "bounds" : "?", drawn_known ? (int)(r[0] * 10000) : 0,
+		    drawn_known ? (int)(r[1] * 10000) : 0, drawn_known ? (int)(r[2] * 10000) : 0, drawn_known ? (int)(r[3] * 10000) : 0, hidden);
 	}
-	pass.draws++;
+}
+
+/* after a draw */
+static void
+drawn_add(void)
+{
+	if (drawn_known && drawn_n < 64 && ngl_draw_count == drawn_count + 1) {
+		drawn[drawn_n].d = ngl_draw;
+		memcpy(drawn[drawn_n++].r, drawn_r, sizeof(drawn_r));
+	}
 }
 
 void
@@ -713,6 +716,15 @@ for call in ('mode, first, count, 0, NULL', 'mode, 0, count, type, indices'):
     f = 'DrawArrays' if 'first' in call else 'DrawElements'
     at = '	draw_prep(st_of(rctx));\n	if (__builtin_expect(ngl_prof_tracing, 0)) {\n		glFinish();\n		uint64_t t = ngl_prof_now();\n		gl' + f + '('
     sub(N + 'eagl.c', at, at.replace('(rctx));\n', '(rctx));\n	hidden_draws(st_of(rctx), ' + call + ');\n', 1))
+sub(N + 'eagl.c', '	NGL_POST(65);\n', '	drawn_add();\n	NGL_POST(65);\n')
+sub(N + 'eagl.c', '	NGL_POST(67);\n', '	drawn_add();\n	NGL_POST(67);\n')
+# the trace: only the draws of big targets
+t = open(N + 'eagl.c').read()
+t = t.replace('	if (ngl_prof_tracing) ngl_prof_draw("%llu fb', '	trace_big = v[2] >= 1000;\n	if (ngl_prof_tracing && trace_big) ngl_prof_draw("%llu fb')
+t = t.replace('	if (ngl_prof_tracing) {\n		ngl_prof_draw("  rect', '	if (ngl_prof_tracing && trace_big) {\n		ngl_prof_draw("  rect')
+t = t.replace('		ngl_prof_draw("  ^ ', '		if (trace_big) ngl_prof_draw("  ^ ')
+t = t.replace('static void\ndraw_trace(', 'static bool trace_big;\nstatic void\ndraw_trace(')
+open(N + 'eagl.c', 'w').write(t)
 sub(N + 'eagl.c', '''	if (fbt <= 0) {
 		draw_trace(prog, fbt, 0);
 ''', '''	st->reads_target = false;
