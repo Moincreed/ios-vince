@@ -1,6 +1,8 @@
 // vinceapps.dylib: in SpringBoard, says on the console what iPadOS thinks of an app that does not appear (VINCEAPP_ID,
-// else YouTube) next to one that does. Test builds only.
+// for example com.google.ios.youtube) next to
+// one that does. Without VINCEAPP_ID: where each touch in SpringBoard lands. Test builds only.
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
@@ -91,13 +93,72 @@ look(NSString *b)
 	    icon && [model respondsToSelector:vis] ? ((BOOL (*)(id, SEL, id))objc_msgSend)(model, vis, icon) : -1]);
 }
 
+// each touch SpringBoard gets: where it lands, and what its window looks like. For alerts that do not react.
+static void (*send0)(id, SEL, UIEvent *);
+
+static NSString *
+chain(UIView *v)
+{
+	NSMutableString *s = [NSMutableString string];
+	for (UIResponder *r = v; r; r = r.nextResponder) {
+		[s appendFormat:@" < %@", NSStringFromClass([r class])];
+		if ([r isKindOfClass:[UIView class]]) {
+			UIView *w = (UIView *)r;
+			if (!w.userInteractionEnabled) [s appendString:@"(no interaction)"];
+			for (UIGestureRecognizer *g in w.gestureRecognizers) [s appendFormat:@"[%@ %ld%@]", NSStringFromClass([g class]), (long)g.state, g.enabled ? @"" : @" off"];
+		}
+	}
+	return s;
+}
+
+static void
+send1(id self, SEL sel, UIEvent *e)
+{
+	@try {
+		if (e.type == UIEventTypeTouches) {
+			for (UITouch *t in e.allTouches) {
+				if (t.phase != UITouchPhaseBegan && t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) continue;
+				CGPoint p = [t locationInView:nil];
+				say([NSString stringWithFormat:@"touch phase %ld at %.0f,%.0f window %@ level %.0f scene %@ message %@ view %@", (long)t.phase, p.x, p.y,
+				    NSStringFromClass([t.window class]), t.window.windowLevel, t.window.windowScene.session.persistentIdentifier,
+				    get(t, "_authenticationMessage") ? @"yes" : @"no", t.view ? chain(t.view) : @"none"]);
+			}
+		}
+	} @catch (id x) {
+		say(@"touch: exception");
+	}
+	send0(self, sel, e);
+}
+
+static void
+windows(void)
+{
+	for (UIWindow *w in ((NSArray * (*)(id, SEL, BOOL, BOOL))objc_msgSend)([UIWindow class], sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, YES)) {
+		UIView *hit = [w hitTest:CGPointMake(316, 826) withEvent:nil];
+		say([NSString stringWithFormat:@"window %@ level %.0f %@ interaction %d hit %@", NSStringFromClass([w class]), w.windowLevel, NSStringFromCGRect(w.frame),
+		    w.userInteractionEnabled, hit ? NSStringFromClass([hit class]) : @"none"]);
+	}
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
 	if (strcmp(getprogname(), "SpringBoard") != 0) return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30ll * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		Method m = class_getInstanceMethod([[UIApplication sharedApplication] class], @selector(sendEvent:));
+		send0 = (void (*)(id, SEL, UIEvent *))method_setImplementation(m, (IMP)send1);
+	});
+	static dispatch_source_t ti;
+	ti = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(ti, dispatch_time(DISPATCH_TIME_NOW, 120ll * NSEC_PER_SEC), 20ll * NSEC_PER_SEC, NSEC_PER_SEC);
+	dispatch_source_set_event_handler(ti, ^{
+		say(@"-- windows");
+		windows();
+	});
+	dispatch_resume(ti);
+	if (getenv("VINCEAPP_ID") == NULL) return;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60ll * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		const char *want = getenv("VINCEAPP_ID");
-		NSString *b = want ? @(want) : @"com.google.ios.youtube";
+		NSString *b = @(getenv("VINCEAPP_ID"));
 		@try {
 			look(@"com.apple.freeform");
 			look(b);
