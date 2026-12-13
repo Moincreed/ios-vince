@@ -1,0 +1,42 @@
+name: vinceweb
+
+# The Safari library (metal/vinceweb.m), built alone so it takes minutes. Goes to the branch web-builds.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vinceweb.yml"
+      - "metal/vinceweb.m"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/pub"
+          for v in "vinceweb" "vinceweb-probe -DVINCEWEB_PROBE"; do
+            set -- $v
+            xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -O2 -Wall -fobjc-arc ${2:-} \
+              -framework Foundation -framework WebKit -framework CoreGraphics -install_name /usr/lib/vinceweb.dylib \
+              -o "$RUNNER_TEMP/pub/$1.dylib" metal/vinceweb.m
+            codesign -s - -f "$RUNNER_TEMP/pub/$1.dylib"
+          done
+      - name: Publish to web-builds branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd "$RUNNER_TEMP/pub"
+          shasum -a 256 *.dylib > SHA256SUMS
+          git init -q -b web-builds
+          echo "${{ github.sha }}" > SOURCE_COMMIT
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "vinceweb for ${{ github.sha }}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" web-builds
