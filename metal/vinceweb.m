@@ -2,6 +2,8 @@
 //   vinceenv2=MobileSafari:DYLD_INSERT_LIBRARIES=/usr/lib/vinceweb.dylib
 // 1. Video: the phone decodes video in software. 1080p gives 8 pictures a second (2.5 CPUs), so pages are told that
 //    this device plays H.264 up to 480p, and YouTube's player is asked for 480p.
+//    Pages also lose backdrop-filter (the blur of what is behind a button): over a video, iPadOS does it again for every
+//    picture, which took the GPU longer than the video itself.
 // 2. With VINCEWEB_PROBE (a build flag) each page logs what it waits for to the console: late timers, animation frames,
 //    requests without an answer. Only the host and 60 characters of a path are logged.
 #import <Foundation/Foundation.h>
@@ -85,6 +87,14 @@ static NSString *const vw_probe = @
 }
 @end
 
+/* a style sheet of the user: its !important rules win over the page's */
+static NSString *const vw_css = @"*,*::before,*::after{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}";
+
+@interface NSObject (VWStyle)
+- (id)initWithSource:(NSString *)source forMainFrameOnly:(BOOL)main;
+- (void)_addUserStyleSheet:(id)sheet;
+@end
+
 static id (*vw_orig_init)(id, SEL, CGRect, id);
 
 static id
@@ -105,6 +115,14 @@ vw_init(id self, SEL sel, CGRect frame, id config)
 			[u addUserScript:[[WKUserScript alloc] initWithSource:vw_probe
 			    injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
 #endif
+			Class sheet = objc_getClass("_WKUserStyleSheet");
+
+			if (sheet != Nil && [u respondsToSelector:@selector(_addUserStyleSheet:)] &&
+			    [sheet instancesRespondToSelector:@selector(initWithSource:forMainFrameOnly:)]) {
+				[(id)u _addUserStyleSheet:[[sheet alloc] initWithSource:vw_css forMainFrameOnly:NO]];
+			} else {
+				vw_log("no user style sheets");
+			}
 			[u addUserScript:[[WKUserScript alloc] initWithSource:vw_video
 			    injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
 		} @catch (NSException *e) {
