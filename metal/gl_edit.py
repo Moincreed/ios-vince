@@ -274,3 +274,159 @@ sub(N + 'view.c', '''		glFlush();
 ''')
 # Draws in the order they were made. Mesa's reordering crashed backboardd (a job used after it was gone), above all with videos.
 sub(N + 'negronigl.c', 'setenv("FD_MESA_DEBUG", "sysmem", 0);', 'setenv("FD_MESA_DEBUG", "sysmem,inorder", 0);')
+# NEGRONIGL_PROF (a file: /private/var/db/negronigl/prof, or the build's default below): every 5 seconds the time spent in
+# the driver's calls, texture barriers, changes of the target and copies of surfaces; and all draws of one video picture.
+sub(N + 'log.c', '''static pthread_once_t once = PTHREAD_ONCE_INIT;
+''', r'''#include <stdatomic.h>
+#include <time.h>
+static _Atomic uint64_t prof_ns[24], prof_n[24], prof_bytes[24];
+static _Atomic uint64_t prof_at;
+static char prof_lines[96][120];
+static _Atomic unsigned prof_line;
+static _Atomic bool prof_video;
+static unsigned prof_traces;
+static uint64_t prof_frame;
+
+uint64_t
+ngl_prof_now(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* what: 0-15 driver calls by number, 16 barriers, 17 targets changed, 18 copies of surfaces, 19 draws, 20 pictures */
+void
+ngl_prof_add(unsigned what, uint64_t ns, uint64_t bytes)
+{
+	if (what < 24) {
+		prof_ns[what] += ns;
+		prof_n[what]++;
+		prof_bytes[what] += bytes;
+	}
+	if (what == 18) {
+		prof_video = true;
+	}
+}
+
+void
+ngl_prof_draw(const char *fmt, ...)
+{
+	unsigned i = prof_line++;
+	if (i < 96) {
+		va_list ap;
+		va_start(ap, fmt);
+		vsnprintf(prof_lines[i], sizeof(prof_lines[i]), fmt, ap);
+		va_end(ap);
+	}
+}
+
+/* a picture is done */
+void
+ngl_prof_frame(void)
+{
+	uint64_t now = ngl_prof_now(), at = prof_at;
+	unsigned lines = prof_line;
+	prof_n[20]++;
+	if (prof_video && lines > 4 && prof_traces < 6 && prof_n[20] % 16 == 0) {
+		prof_traces++;
+		ngl_log("negronigl: PROF picture of %u draws, %llu us since the last one", lines,
+		    (unsigned long long)(now - prof_frame) / 1000);
+		for (unsigned i = 0; i < lines && i < 96; i++) {
+			ngl_log("negronigl: PROF  %s", prof_lines[i]);
+		}
+	}
+	prof_frame = now;
+	prof_line = 0;
+	prof_video = false;
+	if (at == 0) {
+		prof_at = now;
+	} else if (now - at > 5000000000ull) {
+		char s[460];
+		int n = 0;
+		prof_at = now;
+		s[0] = 0;
+		for (unsigned i = 0; i < 24 && n < (int)sizeof(s) - 50; i++) {
+			uint64_t c = atomic_exchange(&prof_n[i], 0), t = atomic_exchange(&prof_ns[i], 0), b = atomic_exchange(&prof_bytes[i], 0);
+			if (c != 0) {
+				n += snprintf(s + n, sizeof(s) - (size_t)n, " %u:%llu/%llums", i, (unsigned long long)c, (unsigned long long)t / 1000000);
+				if (b != 0) n += snprintf(s + n, sizeof(s) - (size_t)n, "/%lluK", (unsigned long long)b / 1024);
+			}
+		}
+		ngl_log("negronigl: PROF %llu ms:%s", (unsigned long long)(now - at) / 1000000, s);
+	}
+}
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+''')
+PROF = '''extern uint64_t ngl_prof_now(void);
+extern void ngl_prof_add(unsigned, uint64_t, uint64_t), ngl_prof_frame(void), ngl_prof_draw(const char *, ...);
+'''
+sub(N + 'drm/negroni_drm.c', '''int
+drmCommandWriteRead(int fd,''', PROF + '''int
+drmCommandWriteRead(int fd,''')
+sub(N + 'drm/negroni_drm.c', '''	(void)fd;
+	int e = command(index, data, size);
+''', '''	(void)fd;
+	extern uint64_t ngl_prof_now(void);
+	extern void ngl_prof_add(unsigned, uint64_t, uint64_t);
+	uint64_t t = ngl_prof_now();
+	int e = command(index, data, size);
+	ngl_prof_add((unsigned)index, ngl_prof_now() - t, 0);
+''')
+sub(N + 'surface.c', '''	glTexImage2D(target, 0, (GLint)ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
+	GLenum err = glGetError();
+''', '''	extern uint64_t ngl_prof_now(void);
+	extern void ngl_prof_add(unsigned, uint64_t, uint64_t);
+	uint64_t prof_t = ngl_prof_now();
+	glTexImage2D(target, 0, (GLint)ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
+	GLenum err = glGetError();
+	ngl_prof_add(18, ngl_prof_now() - prof_t, row * h);
+''')
+sub(N + 'view.c', '''	if (finish_mode) {
+		glFinish();
+''', '''	extern void ngl_prof_frame(void);
+	ngl_prof_frame();
+	if (finish_mode) {
+		glFinish();
+''')
+sub(N + 'eagl.c', '''static void
+draw_prep(struct ngl_state *st)
+{
+''', PROF + '''static void
+draw_trace(GLint prog, GLint fbt, int barrier)
+{
+	static GLint last = -1;
+	GLint v[4] = {0}, s[4] = {0}, fb = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	glGetIntegerv(GL_VIEWPORT, v);
+	if (glIsEnabled(GL_SCISSOR_TEST)) glGetIntegerv(GL_SCISSOR_BOX, s);
+	ngl_prof_add(19, 0, 0);
+	if (fb != last) ngl_prof_add(17, 0, 0);
+	if (barrier) ngl_prof_add(16, 0, 0);
+	ngl_prof_draw("%llu fb %d%s tex %d prog %d view %dx%d scissor %d,%d %dx%d blend %d%s",
+	    (unsigned long long)(ngl_prof_now() / 1000 % 10000000), fb, fb != last ? " NEW" : "", fbt, prog, v[2], v[3],
+	    s[0], s[1], s[2], s[3], glIsEnabled(GL_BLEND), barrier == 2 ? " FETCH" : barrier ? " SELF" : "");
+	last = fb;
+}
+
+static void
+draw_prep(struct ngl_state *st)
+{
+''')
+sub(N + 'eagl.c', '''	if (fbt <= 0) {
+		return;
+	}
+	bool barrier = false;
+''', '''	if (fbt <= 0) {
+		draw_trace(prog, fbt, 0);
+		return;
+	}
+	bool barrier = false;
+''')
+sub(N + 'eagl.c', '''	if (barrier) {
+		glTextureBarrierNV();
+	}
+''', '''	draw_trace(prog, fbt, barrier ? prog < NGL_NAMES && st->fbf_sampler[prog] > 0 ? 2 : 1 : 0);
+	if (barrier) {
+		glTextureBarrierNV();
+	}
+''')
