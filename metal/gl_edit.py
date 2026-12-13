@@ -325,7 +325,12 @@ void
 ngl_prof_frame(void)
 {
 	static int on = -1;
-	if (on < 0) on = access("/private/var/db/negronigl/prof", F_OK) == 0;
+	if (on < 0) {
+		char c = 0;
+		int f = open("/private/var/db/negronigl/prof", O_RDONLY);
+		on = f >= 0 && read(f, &c, 1) == 1 && c == '1';
+		if (f >= 0) close(f);
+	}
 	if (!on) return;
 	uint64_t now = ngl_prof_now(), at = prof_at;
 	unsigned lines = prof_line;
