@@ -328,7 +328,7 @@ ngl_prof_frame(void)
 	unsigned lines = prof_line;
 	prof_n[20]++;
 	bool traced = ngl_prof_tracing;
-	ngl_prof_tracing = prof_video && lines > 4 && prof_traces < 3 && prof_n[20] % 32 == 31;
+	ngl_prof_tracing = prof_video && prof_traces < 3 && prof_n[20] % 32 == 31;
 	if (traced) {
 		prof_traces++;
 		ngl_log("negronigl: PROF picture of %u draws, %llu us since the last one", lines,
