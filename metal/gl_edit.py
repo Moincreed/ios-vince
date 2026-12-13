@@ -486,3 +486,238 @@ for f, call in (('DrawArrays', 'glDrawArrays(mode, first, count);'), ('DrawEleme
 		''' + call + '''
 	}
 ''')
+# Hidden drawing: CoreAnimation draws every layer from the back to the front, also those that an opaque layer covers later
+# (under a video: 5 solid rectangles, the page and 6 more layers, 50 ms of 100). When an opaque rectangle covers all that the
+# current job has drawn, the job's draws are dropped before the GPU sees them. The file /private/var/db/negronigl/no_drop
+# turns it off.
+FB = glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_batch.c')[0]
+sub(FB, '''/* Get per-batch prologue */
+''', '''/* negronigl: forget the job's draws so far, if they are exactly 'draws' and nothing but draws */
+bool ngl_batch_drop(struct fd_batch *batch, unsigned draws);
+bool
+ngl_batch_drop(struct fd_batch *batch, unsigned draws)
+{
+   struct fd_batch_subpass *subpass = batch->subpass;
+
+   if (batch->nondraw || batch->flushed || batch->cleared || batch->prologue || batch->samples.size ||
+       batch->num_draws != draws || subpass->num_draws != draws || !FD_DBG(SYSMEM))
+      return false;
+   fd_ringbuffer_del(subpass->draw);
+   subpass->draw = alloc_ring(batch, 0x100000, 0);
+   fd_ringbuffer_del(batch->draw);
+   batch->draw = fd_ringbuffer_ref(subpass->draw);
+   util_dynarray_clear(&batch->draw_patches);
+   util_dynarray_clear(&batch->fb_read_patches);
+   batch->num_draws = subpass->num_draws = 0;
+   batch->cost = 0;
+   fd_reset_wfi(batch);
+   return true;
+}
+
+/* Get per-batch prologue */
+''')
+sub(G5, '''   static int job = -1;
+   struct fd_context *ctx = fd_context(pctx);
+''', '''   static int job = -1;
+   struct fd_context *ctx = fd_context(pctx);
+
+   if (ngl_drop_want) {
+      ngl_drop_done = ctx->batch && ngl_batch_drop(ctx->batch, ngl_drop_want);
+      ngl_drop_want = 0;
+      if (ngl_drop_done)
+         fd_context_all_dirty(ctx);
+      return;
+   }
+''')
+sub(G5, '''static void
+fd5_texture_barrier(''', '''extern unsigned ngl_drop_want;
+extern bool ngl_drop_done;
+unsigned ngl_drop_want;
+bool ngl_drop_done;
+extern bool ngl_batch_drop(struct fd_batch *batch, unsigned draws);
+
+static void
+fd5_texture_barrier(''')
+sub(N + 'negronigl.h', '''	uint16_t prog_units[NGL_NAMES];''', '''	uint8_t pos_known[NGL_NAMES];            /* the two below are known (read once per link) */
+	GLint pos_attr[NGL_NAMES], pos_matrix[NGL_NAMES];
+	uint16_t prog_units[NGL_NAMES];''')
+sub(N + 'eagl.c', '''	draw_trace(prog, fbt, barrier ?''', '''	st->reads_target = barrier;
+	draw_trace(prog, fbt, barrier ?''')
+sub(N + 'negronigl.h', '''	uint8_t pos_known[NGL_NAMES];''', '''	bool reads_target;                       /* the draw to come reads what it draws on */
+	uint8_t pos_known[NGL_NAMES];''')
+sub(N + 'eagl.c', '''void
+ngl_h_DrawArrays(void *rctx,''', r'''/* what the current job has drawn: the rectangle around it (clip space), and the number of draws */
+static struct { GLint fb; unsigned draws; float r[4]; bool all; } pass = {.fb = -1};
+extern unsigned ngl_drop_want;
+extern bool ngl_drop_done;
+
+/* memory of a buffer object or of the program */
+static const uint8_t *
+buffer_read(GLenum target, GLuint buffer, const void *at, size_t len, bool *unmap)
+{
+	GLint mapped = 0;
+	void *p = NULL;
+	*unmap = false;
+	if (buffer == 0) return at;
+	glGetBufferParameteriv(target, GL_BUFFER_MAPPED, &mapped);
+	if (mapped) {
+		glGetBufferPointerv(target, GL_BUFFER_MAP_POINTER, &p);
+		return p ? (const uint8_t *)p + (uintptr_t)at : NULL;
+	}
+	p = glMapBufferRange(target, (GLintptr)at, (GLsizeiptr)len, GL_MAP_READ_BIT);
+	*unmap = p != NULL;
+	return p;
+}
+
+/* The rectangle (clip space) that a draw of at most 6 points fills or lies in. False: not known. */
+static bool
+draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum type, const void *indices, float r[4], bool *full)
+{
+	unsigned idx[6], lo = ~0u, hi = 0, corners = 0;
+	GLint on = 0, size = 0, ty = 0, stride = 0, vbo = 0, ebo = 0, was = 0;
+	void *ptr = NULL;
+	bool unmap = false;
+	float m[16], x[6], y[6];
+	*full = false;
+	if (prog <= 0 || prog >= NGL_NAMES || count < 3 || count > 6) return false;
+	if (!st->pos_known[prog]) {
+		st->pos_known[prog] = 1;
+		st->pos_attr[prog] = glGetAttribLocation((GLuint)prog, "vertex_position");
+		st->pos_matrix[prog] = glGetUniformLocation((GLuint)prog, "vertex_matrix");
+	}
+	if (st->pos_attr[prog] < 0 || st->pos_matrix[prog] < 0) return false;
+	if (type != 0) {
+		size_t is = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
+		glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebo);
+		const uint8_t *p = buffer_read(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo, indices, is * (size_t)count, &unmap);
+		if (p == NULL) return false;
+		for (GLsizei i = 0; i < count; i++) {
+			idx[i] = is == 1 ? p[i] : is == 2 ? ((const uint16_t *)(const void *)p)[i] : ((const uint32_t *)(const void *)p)[i];
+		}
+		if (unmap) glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+	} else {
+		for (GLsizei i = 0; i < count; i++) idx[i] = (unsigned)(first + i);
+	}
+	for (GLsizei i = 0; i < count; i++) {
+		lo = idx[i] < lo ? idx[i] : lo;
+		hi = idx[i] > hi ? idx[i] : hi;
+	}
+	GLuint a = (GLuint)st->pos_attr[prog];
+	glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
+	glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_SIZE, &size);
+	glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_TYPE, &ty);
+	glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &stride);
+	glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vbo);
+	glGetVertexAttribPointerv(a, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+	static unsigned told;
+	if (told < 3) {
+		told++;
+		ngl_log("negronigl: points: on %d size %d type %#x stride %d vbo %d ebo %d index %#x", on, size, ty, stride, vbo, ebo, type);
+	}
+	if (!on || ty != GL_FLOAT || size < 2 || hi - lo > 64) return false;
+	if (stride == 0) stride = size * 4;
+	glGetUniformfv((GLuint)prog, st->pos_matrix[prog], m);
+	if (vbo != 0) {
+		glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &was);
+		if (was != vbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
+	}
+	const uint8_t *v = buffer_read(GL_ARRAY_BUFFER, (GLuint)vbo, (const uint8_t *)ptr + (size_t)lo * (size_t)stride,
+	    (size_t)(hi - lo) * (size_t)stride + (size_t)size * 4, &unmap);
+	bool ok = v != NULL;
+	for (GLsizei i = 0; i < count && ok; i++) {
+		float p[4] = {0, 0, 0, 1};
+		memcpy(p, v + (size_t)(idx[i] - lo) * (size_t)stride, (size_t)size * 4);
+		float w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15] * p[3];
+		x[i] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12] * p[3];
+		y[i] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13] * p[3];
+		ok = w > 0.9999f && w < 1.0001f;
+	}
+	if (unmap) glUnmapBuffer(GL_ARRAY_BUFFER);
+	if (vbo != 0 && was != vbo) glBindBuffer(GL_ARRAY_BUFFER, (GLuint)was);
+	if (!ok) return false;
+	r[0] = r[2] = x[0];
+	r[1] = r[3] = y[0];
+	for (GLsizei i = 1; i < count; i++) {
+		r[0] = x[i] < r[0] ? x[i] : r[0];
+		r[1] = y[i] < r[1] ? y[i] : r[1];
+		r[2] = x[i] > r[2] ? x[i] : r[2];
+		r[3] = y[i] > r[3] ? y[i] : r[3];
+	}
+	const float e = 0.00005f;
+	for (GLsizei i = 0; i < count; i++) {
+		bool l = x[i] < r[0] + e, g = x[i] > r[2] - e, b = y[i] < r[1] + e, t = y[i] > r[3] - e;
+		if ((!l && !g) || (!b && !t)) return true;     /* not a rectangle along the axes: only the bounds */
+		corners |= 1u << ((g ? 1 : 0) | (t ? 2 : 0));
+	}
+	*full = corners == 15 && r[2] - r[0] > 4 * e && r[3] - r[1] > 4 * e;
+	return true;
+}
+
+/* before a draw */
+static void
+hidden_draws(struct ngl_state *st, GLenum mode, GLint first, GLsizei count, GLenum type, const void *indices)
+{
+	static int off = -1;
+	GLint prog = 0, fb = 0;
+	float r[4];
+	bool full = false;
+	if (off < 0) off = access(NGL_GATE_DIR "/no_drop", F_OK) == 0;
+	if (off) return;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+	if (fb != pass.fb) {
+		pass.fb = fb;
+		pass.draws = 0;
+		pass.all = false;
+	}
+	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+	bool known = draw_rect(st, prog, first, count, type, indices, r, &full);
+	if (known) {
+		for (int i = 0; i < 4; i++) r[i] = r[i] < -1 ? -1 : r[i] > 1 ? 1 : r[i];
+	}
+	if (ngl_prof_tracing) {
+		ngl_prof_draw("  rect %s %d %d %d %d", full ? "full" : known ? "bounds" : "?", known ? (int)(r[0] * 10000) : 0,
+		    known ? (int)(r[1] * 10000) : 0, known ? (int)(r[2] * 10000) : 0, known ? (int)(r[3] * 10000) : 0);
+	}
+	const float e = 0.0001f;
+	if (full && !pass.all && pass.draws > 0 && !st->reads_target && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_SCISSOR_TEST) &&
+	    !glIsEnabled(GL_STENCIL_TEST) && !glIsEnabled(GL_DEPTH_TEST) &&
+	    ((mode == GL_TRIANGLES && count == 6) || ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4)) &&
+	    r[0] <= pass.r[0] + e && r[1] <= pass.r[1] + e && r[2] >= pass.r[2] - e && r[3] >= pass.r[3] - e) {
+		GLboolean mask[4] = {0};
+		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+		if (mask[0] && mask[1] && mask[2] && mask[3]) {
+			ngl_drop_done = false;
+			ngl_drop_want = pass.draws;
+			glTextureBarrierNV();
+			ngl_drop_want = 0;
+			ngl_prof_add(ngl_drop_done ? 21 : 22, 0, (uint64_t)pass.draws * 1024);
+			if (ngl_drop_done) pass.draws = 0;
+		}
+	}
+	if (!known) {
+		pass.all = true;
+	} else if (pass.draws == 0) {
+		memcpy(pass.r, r, sizeof(r));
+	} else {
+		pass.r[0] = r[0] < pass.r[0] ? r[0] : pass.r[0];
+		pass.r[1] = r[1] < pass.r[1] ? r[1] : pass.r[1];
+		pass.r[2] = r[2] > pass.r[2] ? r[2] : pass.r[2];
+		pass.r[3] = r[3] > pass.r[3] ? r[3] : pass.r[3];
+	}
+	pass.draws++;
+}
+
+void
+ngl_h_DrawArrays(void *rctx,''')
+for call in ('mode, first, count, 0, NULL', 'mode, 0, count, type, indices'):
+    f = 'DrawArrays' if 'first' in call else 'DrawElements'
+    at = '	draw_prep(st_of(rctx));\n	if (__builtin_expect(ngl_prof_tracing, 0)) {\n		glFinish();\n		uint64_t t = ngl_prof_now();\n		gl' + f + '('
+    sub(N + 'eagl.c', at, at.replace('(rctx));\n', '(rctx));\n	hidden_draws(st_of(rctx), ' + call + ');\n', 1))
+sub(N + 'eagl.c', '''	if (fbt <= 0) {
+		draw_trace(prog, fbt, 0);
+''', '''	st->reads_target = false;
+	if (fbt <= 0) {
+		draw_trace(prog, fbt, 0);
+''')
+sub(N + 'shaders.c', '	st->prog_units[program] = 0;\n', '	st->prog_units[program] = 0;\n	st->pos_known[program] = 0;\n')
+sub(N + 'eagl.c', '#include <string.h>\n', '#include <string.h>\n#include <unistd.h>\n')
