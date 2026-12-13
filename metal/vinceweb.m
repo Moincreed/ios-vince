@@ -64,7 +64,7 @@ static NSString *const vw_probe = @
     "var v=document.querySelector('video');"
     "r(Math.round(now/1000)+'s '+document.readyState+' raf '+raf+' late '+Math.round(late)+' nodes '+document.getElementsByTagName('*').length"
     "+' res '+E.length+(L?' last '+Math.round(L.responseEnd)+' '+u(L.name):'')+' paint '+(P['first-contentful-paint']||'-')"
-    "+(v?' video '+v.videoWidth+'x'+v.videoHeight+' rs'+v.readyState+(v.paused?' paused':' at '+v.currentTime.toFixed(1)):'')"
+    "+(v?' video '+v.videoWidth+'x'+v.videoHeight+' rs'+v.readyState+(v.paused?' paused':' at '+v.currentTime.toFixed(1)+' q'+(function(q){return q.totalVideoFrames+'/'+q.droppedVideoFrames})(v.getVideoPlaybackQuality())):'')"
     "+' waiting '+w.length+': '+w.slice(0,4).map(function(x){return Math.round(x[0]/100)/10+'s '+x[1]}).join(', '));"
     "raf=0;if(++n>150)clearInterval(s)},1000);"
     "})();";
