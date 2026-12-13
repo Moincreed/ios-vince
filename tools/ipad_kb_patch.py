@@ -23,6 +23,7 @@ PATCHES = [
     (0x1896d17a0, 'f3d79f1a', '13008052', 'derived keyboard: cset w19,gt (height > 1194) -> mov w19,#0'),
     (0x1896d1880, 'e8c79f1a', '28008052', 'derived keyboard: cset w8,le (height <= 1194) -> mov w8,#1'),
     (0x18835f39c, '540100b4', '0a000014', 'QuartzCore detach layer: cbz x20 -> b (no display layers: video is drawn by the GPU)'),
+    (0x1884be6b8, 'e8979f1a', '28008052', 'QuartzCore: look once for IOAcceleratorES (there is none), not 300 times 0.1 s: pages were blank for up to 30 s'),
 ]
 
 
