@@ -357,41 +357,38 @@ ngl_prof_frame(void)
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 ''')
-PROF = '''extern uint64_t ngl_prof_now(void);
-extern void ngl_prof_add(unsigned, uint64_t, uint64_t), ngl_prof_frame(void), ngl_prof_draw(const char *, ...);
+PROF = '''uint64_t ngl_prof_now(void);
+void ngl_prof_add(unsigned what, uint64_t ns, uint64_t bytes);
+void ngl_prof_draw(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void ngl_prof_frame(void);
 '''
-sub(N + 'drm/negroni_drm.c', '''int
-drmCommandWriteRead(int fd,''', PROF + '''int
-drmCommandWriteRead(int fd,''')
+sub(N + 'drm/negroni_drm.h', '''void ngl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+''', '''void ngl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+''' + PROF)
 sub(N + 'drm/negroni_drm.c', '''	(void)fd;
 	int e = command(index, data, size);
 ''', '''	(void)fd;
-	extern uint64_t ngl_prof_now(void);
-	extern void ngl_prof_add(unsigned, uint64_t, uint64_t);
 	uint64_t t = ngl_prof_now();
 	int e = command(index, data, size);
 	ngl_prof_add((unsigned)index, ngl_prof_now() - t, 0);
 ''')
 sub(N + 'surface.c', '''	glTexImage2D(target, 0, (GLint)ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum err = glGetError();
-''', '''	extern uint64_t ngl_prof_now(void);
-	extern void ngl_prof_add(unsigned, uint64_t, uint64_t);
-	uint64_t prof_t = ngl_prof_now();
+''', '''	uint64_t prof_t = ngl_prof_now();
 	glTexImage2D(target, 0, (GLint)ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum err = glGetError();
 	ngl_prof_add(18, ngl_prof_now() - prof_t, row * h);
 ''')
 sub(N + 'view.c', '''	if (finish_mode) {
 		glFinish();
-''', '''	extern void ngl_prof_frame(void);
-	ngl_prof_frame();
+''', '''	ngl_prof_frame();
 	if (finish_mode) {
 		glFinish();
 ''')
 sub(N + 'eagl.c', '''static void
 draw_prep(struct ngl_state *st)
 {
-''', PROF + '''static void
+''', '''static void
 draw_trace(GLint prog, GLint fbt, int barrier)
 {
 	static GLint last = -1;
@@ -430,3 +427,45 @@ sub(N + 'eagl.c', '''	if (barrier) {
 		glTextureBarrierNV();
 	}
 ''')
+# A texture barrier ended the job and started another one. Draws go straight to memory here (sysmem), so it is enough that
+# the GPU writes back its colour cache and drops its texture cache between two draws (what the end of a job and the start
+# of the next one do). The file /private/var/db/negronigl/barrier_job brings the old way back.
+G5 = glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c')[0]
+sub(G5, '''void
+fd5_gmem_init(struct pipe_context *pctx) disable_thread_safety_analysis
+{
+''', '''static void
+fd5_texture_barrier(struct pipe_context *pctx, unsigned flags) disable_thread_safety_analysis
+{
+   static int job = -1;
+   struct fd_context *ctx = fd_context(pctx);
+
+   if (job < 0)
+      job = access("/private/var/db/negronigl/barrier_job", F_OK) == 0;
+   if (job || !FD_DBG(SYSMEM)) {
+      fd_context_flush(pctx, NULL, 0);
+      return;
+   }
+
+   struct fd_batch *batch = fd_context_batch(ctx);
+   struct fd_ringbuffer *ring = batch->draw;
+
+   fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
+   fd_reset_wfi(batch);
+   fd_wfi(batch, ring);
+   fd5_cache_flush(batch, ring);
+   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
+   fd_reset_wfi(batch);
+   fd_wfi(batch, ring);
+   fd_batch_reference(&batch, NULL);
+}
+
+void
+fd5_gmem_init(struct pipe_context *pctx) disable_thread_safety_analysis
+{
+   pctx->texture_barrier = fd5_texture_barrier;
+''')
+sub(G5, '#include "pipe/p_state.h"\n', '#include <unistd.h>\n#include "pipe/p_state.h"\n')
+sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_context.c')[0],
+    '   pctx->texture_barrier = fd_texture_barrier;\n',
+    '   if (!pctx->texture_barrier)\n      pctx->texture_barrier = fd_texture_barrier;\n')
