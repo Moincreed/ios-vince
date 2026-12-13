@@ -587,7 +587,7 @@ ngl_cover(const struct ngl_box *c)
    }
 }
 
-static inline void
+__attribute__((no_thread_safety_analysis)) static inline void
 fd5_draw(struct fd_batch *batch,''')
 sub(D5, '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
 ''', '''   struct ngl_past *past = NULL;
