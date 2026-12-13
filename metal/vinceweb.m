@@ -2,6 +2,7 @@
 //   vinceenv2=MobileSafari:DYLD_INSERT_LIBRARIES=/usr/lib/vinceweb.dylib
 // 1. Video: the phone decodes video in software. 1080p gives 8 pictures a second (2.5 CPUs), so pages are told that
 //    this device plays H.264 up to 480p, and YouTube's player is asked for 480p.
+//    While a video plays, the shadows and blurs of the page go (filter: drop-shadow, blur).
 //    Pages also lose backdrop-filter (the blur of what is behind a button): over a video, iPadOS does it again for every
 //    picture, which took the GPU longer than the video itself.
 // 2. With VINCEWEB_PROBE (a build flag) each page logs what it waits for to the console: late timers, animation frames,
@@ -40,12 +41,21 @@ static NSString *const vw_video = @
     "['movie_player','shorts-player'].forEach(function(i){var p=document.getElementById(i);"
     "if(p&&p.setPlaybackQualityRange&&p.getPlaybackQuality)try{var q=p.getPlaybackQuality();"
     "if(/^hd|highres/.test(q))p.setPlaybackQualityRange('tiny','large')}catch(e){}})},1000);"
+    // shadows and blurs over a video: each is four more drawings of its area for every picture of the video
+    "function scan(){var l=document.getElementsByTagName('*'),s='';for(var i=0;i<l.length;i++){var e=l[i],c=getComputedStyle(e),f=c.filter;"
+    "if(f&&f!='none'&&/drop-shadow|blur/.test(f)){s+=' filter '+tag(e)+' '+f.slice(0,60);e.style.setProperty('filter','none','important')}"
+    "else if(window.vw_report){var k=(c.webkitMaskImage&&c.webkitMaskImage!='none'?' mask':'')+(c.mixBlendMode!='normal'?' blend':'')"
+    "+(f&&f!='none'?' '+f.slice(0,30):'')+(c.opacity<1&&c.opacity>0?' opacity '+c.opacity:'')+(/transform|opacity/.test(c.willChange)?' will':'')"
+    "+(c.clipPath&&c.clipPath!='none'?' clip':'')+(c.overflow!='visible'&&c.borderRadius!='0px'?' round':'');"
+    "if(k&&c.display!='none'&&e.offsetWidth*e.offsetHeight>40000)s+=' |'+tag(e)+k}}if(s&&window.vw_report)for(var j=0;j<s.length&&j<2400;j+=400)vw_report('scan'+s.slice(j,j+400))}"
+    "function tag(e){return e.tagName.toLowerCase()+'.'+String(e.className&&e.className.baseVal||e.className||e.id).slice(0,40)+' '+e.offsetWidth+'x'+e.offsetHeight}"
+    "document.addEventListener('playing',function(e){if(e.target.tagName=='VIDEO')[300,2000,6000].forEach(function(t){setTimeout(scan,t)})},true);"
     "})();";
 
 #ifdef VINCEWEB_PROBE
 static NSString *const vw_probe = @
     "(function(){var t0=performance.now(),n=0,raf=0,idle=0,late=0,last=t0,open={},id=0;"
-    "function r(m){try{window.webkit.messageHandlers.vinceweb.postMessage(String(m))}catch(e){}}"
+    "function r(m){try{window.webkit.messageHandlers.vinceweb.postMessage(String(m))}catch(e){}}window.vw_report=r;"
     "function u(x){try{var a=new URL(x&&x.url||x,location.href);return a.host+a.pathname.slice(0,60)}catch(e){return '?'}}"
     "var F=window.fetch;window.fetch=function(a){var i=++id;open[i]=['fetch '+u(a),performance.now()];"
     "var p=F.apply(this,arguments);p.then(function(){delete open[i]},function(){delete open[i]});return p};"
