@@ -1,0 +1,231 @@
+xnu: 0272 vincestat=N: where the time goes
+
+One line every N seconds: Wi-Fi bytes, storage bytes and busy time, free
+memory and the busiest processes; vincestatsmp=1 adds the stacks of busy
+WebKit processes. Also says which processes get JIT memory. Off without
+the boot-args. For the slow Safari pages and the 8 fps video.
+
+diff --git a/bsd/dev/vince_mmc.c b/bsd/dev/vince_mmc.c
+index 92038fa..126a16d 100644
+--- a/bsd/dev/vince_mmc.c
++++ b/bsd/dev/vince_mmc.c
+@@ -31,6 +31,9 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <sys/vnode.h>
++#include <sys/proc_internal.h>
++#include <sys/bsdtask_info.h>
++#include <net/kpi_interface.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+@@ -56,6 +59,13 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void vince_log_start(void);
+ static void vince_mgreset_start(void);
++static void vince_stat_start(void);
++extern task_t proc_task(proc_t);
++extern unsigned int vm_page_free_count;
++extern void sweet_sample_task(const char *name, int pid, task_t task);  /* osfmk/kern/exception.c */
++/* storage use since boot, for vince_stat_thread */
++static volatile uint64_t vst_rd_bytes, vst_wr_bytes, vst_io_time;
++static volatile uint32_t vst_ios;
+ 
+ #define SDCC1_PHYS      0x07824000ul    /* MCI core; the SDHCI registers start at +0x900 */
+ #define GCC_SDCC1_PHYS  0x01842000ul    /* SDCC1 BCR, then the apps RCG at +4 */
+@@ -849,6 +859,7 @@ vince_mmc_strategy(buf_t bp)
+ 	}
+ 
+ 	lck_mtx_lock(&vince_mmc_lock);
++	uint64_t began = mach_absolute_time();
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint32_t skip = (uint32_t)(pos % SECTOR);
+@@ -877,6 +888,13 @@ vince_mmc_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++	vst_io_time += mach_absolute_time() - began;
++	vst_ios++;
++	if (reading) {
++		vst_rd_bytes += count;
++	} else {
++		vst_wr_bytes += count;
++	}
+ 	lck_mtx_unlock(&vince_mmc_lock);
+ 	buf_unmap(bp);
+ 
+@@ -1047,6 +1065,7 @@ vince_mmc_init(void)
+ 	    want, vm.first, vm.nsect * SECTOR >> 20, fs, vm.rw ? "read-write" : "read-only");
+ 	vince_log_start();
+ 	vince_mgreset_start();
++	vince_stat_start();
+ 	sweet_sample_start();
+ 	vince_input_start();
+ 	vince_ctl_start();
+@@ -1054,6 +1073,140 @@ vince_mmc_init(void)
+ 	return 0;
+ }
+ 
++/*
++ * Where does the time go? With boot-arg vincestat=N, every N seconds one line: bytes over Wi-Fi (en0), storage bytes
++ * and the time it was busy, free memory, and the processes that used the most CPU (percent of one CPU). With
++ * vincestatsmp=1 also the stacks of WebKit processes that used more than 30 % (at most 60 times).
++ */
++#define VST_PROCS       512
++#define VST_TOP         6
++
++struct vst_proc {
++	int pid;
++	uint64_t time;
++};
++static struct vst_proc vst_old[VST_PROCS], vst_new[VST_PROCS];
++static struct {
++	int pid;
++	uint64_t used;
++	char name[20];
++} vst_top[VST_TOP];
++static uint32_t vst_n_old, vst_n_new, vst_smp, vst_smp_left = 60;
++static uint32_t vst_secs;
++static uint64_t vst_interval;
++
++static int
++vst_proc_one(proc_t p, __unused void *arg)
++{
++	struct proc_taskinfo_internal ti;
++	task_t task = proc_task(p);
++	int pid = proc_pid(p);
++	uint64_t t, used;
++
++	if (task == TASK_NULL || vst_n_new >= VST_PROCS) {
++		return PROC_RETURNED;
++	}
++	bzero(&ti, sizeof(ti));
++	fill_taskprocinfo(task, &ti);
++	t = ti.pti_total_user + ti.pti_total_system;
++	used = t;
++	for (uint32_t i = 0; i < vst_n_old; i++) {
++		if (vst_old[i].pid == pid) {
++			used = t >= vst_old[i].time ? t - vst_old[i].time : 0;
++			break;
++		}
++	}
++	vst_new[vst_n_new].pid = pid;
++	vst_new[vst_n_new].time = t;
++	vst_n_new++;
++	for (uint32_t i = 0; i < VST_TOP; i++) {
++		if (used > vst_top[i].used) {
++			for (uint32_t k = VST_TOP - 1; k > i; k--) {
++				vst_top[k] = vst_top[k - 1];
++			}
++			vst_top[i].pid = pid;
++			vst_top[i].used = used;
++			proc_name(pid, vst_top[i].name, (int)sizeof(vst_top[i].name));
++			break;
++		}
++	}
++	if (vst_smp && vst_smp_left > 0 && vst_interval != 0 && used * 100 / vst_interval > 30) {
++		char name[20];
++
++		proc_name(pid, name, (int)sizeof(name));
++		if (strncmp(name, "com.apple.WebKit", 16) == 0) {
++			vst_smp_left--;
++			sweet_sample_task(name, pid, task);
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static void
++vince_stat_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	uint64_t last = mach_absolute_time(), rd = 0, wr_b = 0, io = 0, net_in = 0, net_out = 0;
++	uint32_t ios = 0;
++
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "vincestat", hz * (int)vst_secs);
++
++		uint64_t now = mach_absolute_time(), up = 0, span = 0, busy = 0;
++		uint64_t rd1 = vst_rd_bytes, wr1 = vst_wr_bytes, io1 = vst_io_time, in1 = net_in, out1 = net_out;
++		uint32_t ios1 = vst_ios;
++		ifnet_t ifp = NULL;
++
++		if (ifnet_find_by_name("en0", &ifp) == 0) {
++			struct ifnet_stats_param st;
++
++			bzero(&st, sizeof(st));
++			if (ifnet_stat(ifp, &st) == 0) {
++				in1 = st.bytes_in;
++				out1 = st.bytes_out;
++			}
++			ifnet_release(ifp);
++		}
++		absolutetime_to_nanoseconds(now, &up);
++		absolutetime_to_nanoseconds(now - last, &span);
++		absolutetime_to_nanoseconds(io1 - io, &busy);
++		vst_interval = now - last;
++		vst_n_new = 0;
++		bzero(vst_top, sizeof(vst_top));
++		proc_iterate(PROC_ALLPROCLIST, vst_proc_one, NULL, NULL, NULL);
++		printf("VST %llu ms (%llu): wifi in %llu out %llu KB, disk rd %llu wr %llu KB %u ios busy %llu ms, free %u MB\n",
++		    up / 1000000, span / 1000000, (in1 - net_in) >> 10, (out1 - net_out) >> 10, (rd1 - rd) >> 10,
++		    (wr1 - wr_b) >> 10, ios1 - ios, busy / 1000000,
++		    (uint32_t)(((uint64_t)vm_page_free_count * PAGE_SIZE) >> 20));
++		for (uint32_t i = 0; i < VST_TOP && vst_top[i].used != 0 && vst_interval != 0; i++) {
++			printf("VST   %llu%% %s[%d]\n", vst_top[i].used * 100 / vst_interval, vst_top[i].name, vst_top[i].pid);
++		}
++		bcopy(vst_new, vst_old, sizeof(vst_old));
++		vst_n_old = vst_n_new;
++		last = now;
++		rd = rd1;
++		wr_b = wr1;
++		io = io1;
++		ios = ios1;
++		net_in = in1;
++		net_out = out1;
++	}
++}
++
++static void
++vince_stat_start(void)
++{
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("vincestat", &vst_secs, sizeof(vst_secs)) || vst_secs == 0 || vst_secs > 60) {
++		return;
++	}
++	(void)PE_parse_boot_argn("vincestatsmp", &vst_smp, sizeof(vst_smp));
++	if (kernel_thread_start(vince_stat_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /*
+  * Persistent console log on eMMC (same on-disk format as sweet's UFS "sweetlog", so tools/sweet-log-pull.sh and
+  * friends read it): the last (1 MiB + 512 B) of the partition hold a header sector
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -340,14 +340,20 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 	 */
+ 	if (flags & MAP_JIT) {
+ 		static int vince_jit = -1;
++		static int vince_jit_told;
+ 
+ 		if (vince_jit < 0) {
+ 			int v = 0;
+ 
+ 			vince_jit = PE_parse_boot_argn("vincejit", &v, sizeof(v)) && v;
+ 		}
+ 		if (!vince_jit) {
+ 			return ENOMEM;
+ 		}
++		if (vince_jit_told < 12) {
++			vince_jit_told++;
++			printf("VINCE JIT: pid %d asks for %llu KB of JIT memory, prot 0x%x flags 0x%x\n", proc_pid(p),
++			    (unsigned long long)uap->len >> 10, uap->prot, flags);
++		}
+ 	}
+ #endif
+ 	if (flags & MAP_JIT) {
