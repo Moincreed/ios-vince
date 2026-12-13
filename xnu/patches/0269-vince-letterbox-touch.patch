@@ -1,0 +1,46 @@
+xnu: 0269 vince ignore new touches in display letterbox bars
+
+Physical touches in the black bars were clamped into the rendered viewport
+and reported as edge gestures. Ignore those contacts until they lift, while
+allowing gestures that began in the visible area to cross its boundary.
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index df5b60a..1cda369 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -377,6 +377,9 @@ private:
+ 	int fMinX, fMaxX;       /* panel columns that show the display (VINCE scale-to-fit: the bars are outside) */
+ 	int fMinY, fMaxY;       /* panel rows that show it (bars above and below for a canvas wider than 1:2) */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	bool fIgnoreUntilUp[SWEET_TOUCH_FINGERS] = {};
++#endif
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
+@@ -506,11 +509,23 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < fMinX ? fMinX : (x > fMaxX ? fMaxX : x);
+-	y = y < fMinY ? fMinY : (y > fMaxY ? fMaxY : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++	/* Contacts that start in a black bar stay ignored through release. */
++	if (down && !was && ((fMinX > 0 && (x < fMinX || x > fMaxX)) ||
++	    (fMinY > 0 && (y < fMinY || y > fMaxY)))) {
++		fIgnoreUntilUp[finger] = true;
++	}
++	if (fIgnoreUntilUp[finger]) {
++		fIgnoreUntilUp[finger] = down;
++		IOLockUnlock(fLock);
++		return;
++	}
++#endif
++	x = x < fMinX ? fMinX : (x > fMaxX ? fMaxX : x);
++	y = y < fMinY ? fMinY : (y > fMaxY ? fMaxY : y);
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+ 	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+ 	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);

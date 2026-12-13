@@ -1,0 +1,318 @@
+xnu: 0270 serialize Bluetooth SMD access across Pronto restarts
+
+Pause both transmit and receive before Pronto resets the rings. Keep the
+receiver alive through channel-open errors and publish a generation only
+after a successful firmware restart. Reject reopen attempts superseded by
+another restart.
+
+diff --git a/bsd/dev/vince_bt.c b/bsd/dev/vince_bt.c
+index 1ccbd05..391a83f 100644
+--- a/bsd/dev/vince_bt.c
++++ b/bsd/dev/vince_bt.c
+@@ -35,6 +35,7 @@
+ extern kern_return_t thread_terminate(thread_t);
+ void vince_bt_start(void);
+ extern int vince_bt_iokit_publish(void);
++extern volatile uint32_t vince_pronto_generation;
+ 
+ #define RXSZ            0x8000u         /* H4 byte ring towards bluetoothd, power of two */
+ #define MAXH4           (4 + 1024 + 64)
+@@ -42,11 +43,16 @@ extern int vince_bt_iokit_publish(void);
+ 
+ static lck_grp_t *vbt_grp;
+ static lck_mtx_t *vbt_lock;
++/* Serialize access to the firmware rings separately from the host RX queue. */
++static LCK_GRP_DECLARE(vbt_smd_grp, "vince_bt_smd");
++static LCK_MTX_DECLARE(vbt_smd_lock, &vbt_smd_grp);
+ static uint8_t vbt_rx[RXSZ];
+ static uint32_t vbt_head, vbt_tail;             /* free-running */
+ static struct selinfo vbt_sel;
+ static struct vsmd_ch vbt_cmd, vbt_acl;
+ static bool vbt_up;
++static bool vbt_pronto_paused;
++static uint32_t vbt_pause_generation;
+ static int vbt_opens;
+ static int vbt_logged;
+ static int vbt_logmax = LOGMAX;        /* boot-arg vincebtlog=N: log N packets (to follow a pairing) */
+@@ -57,6 +63,33 @@ static int vbt_major = -1;
+ static uint8_t vbt_tx[MAXH4];
+ static uint32_t vbt_txn;
+ 
++static bool
++vbt_ready(void)
++{
++	lck_mtx_lock(&vbt_smd_lock);
++	bool ready = vbt_up;
++	lck_mtx_unlock(&vbt_smd_lock);
++	return ready;
++}
++
++static int
++vbt_smd_send(struct vsmd_ch *ch, const void *buf, uint32_t len)
++{
++	lck_mtx_lock(&vbt_smd_lock);
++	int ret = vbt_up ? vince_smd_send(ch, buf, len) : -EAGAIN;
++	lck_mtx_unlock(&vbt_smd_lock);
++	return ret;
++}
++
++static int
++vbt_smd_recv(struct vsmd_ch *ch, void *buf, uint32_t len)
++{
++	lck_mtx_lock(&vbt_smd_lock);
++	int ret = vbt_up ? vince_smd_recv(ch, buf, len, 0) : -EAGAIN;
++	lck_mtx_unlock(&vbt_smd_lock);
++	return ret;
++}
++
+ static void
+ vbt_log(const char *what, const uint8_t *p, uint32_t n)
+ {
+@@ -123,7 +156,7 @@ vbt_fake_vendor(uint16_t opcode, const uint8_t *params, uint32_t plen)
+ static void
+ vbt_send_packet(const uint8_t *p, uint32_t n)
+ {
+-	if (!vbt_up) {
++	if (!vbt_ready()) {
+ 		return;
+ 	}
+ 	vbt_log("host->ctrl", p, n);
+@@ -147,11 +180,11 @@ vbt_send_packet(const uint8_t *p, uint32_t n)
+ 			vbt_rx_push(0x04, ev, sizeof(ev));
+ 			return;
+ 		}
+-		(void)vince_smd_send(&vbt_cmd, p + 1, n - 1);
++		(void)vbt_smd_send(&vbt_cmd, p + 1, n - 1);
+ 		break;
+ 	}
+ 	case 0x02:              /* ACL */
+-		(void)vince_smd_send(&vbt_acl, p + 1, n - 1);
++		(void)vbt_smd_send(&vbt_acl, p + 1, n - 1);
+ 		break;
+ 	default:
+ 		break;          /* SCO and anything else: not supported */
+@@ -386,12 +419,15 @@ vbt_set_address(uint8_t *buf, uint32_t bufsz)
+ 
+ 	bcopy(vbt_addr, cmd + 6, sizeof(vbt_addr));
+ 	vbt_log("host->ctrl (BD address)", cmd, sizeof(cmd));
+-	if (vince_smd_send(&vbt_cmd, cmd, sizeof(cmd)) != 0) {
++	if (vbt_smd_send(&vbt_cmd, cmd, sizeof(cmd)) != 0) {
+ 		printf("VINCE BT: BD address command not sent\n");
+ 		return;
+ 	}
+ 	for (int i = 0; i < 500 && got < 2; i++) {
+-		n = vince_smd_recv(&vbt_cmd, buf, bufsz, 0);
++		n = vbt_smd_recv(&vbt_cmd, buf, bufsz);
++		if (n == -EAGAIN) {
++			return;
++		}
+ 		if (n <= 0) {
+ 			vince_smd_sleep(2);
+ 			continue;
+@@ -410,39 +446,76 @@ vbt_set_address(uint8_t *buf, uint32_t bufsz)
+ }
+ 
+ 
+-extern volatile uint32_t vince_pronto_generation;
+-
+ /*
+- * 0268: vince_wlan.c calls this just before it restarts Pronto. Until the thread below has the new channels open, nothing
+- * from bluetoothd may reach the old ones: a command written there (bluetoothd starts again while the firmware calibrates)
+- * left the new channel's read and write positions apart, and every later answer was garbage, so bluetoothd quit for good.
++ * Called before the WLAN worker resets Pronto. The receive worker and its address command use the same mutex as
++ * bluetoothd's sends, so all ring accesses finish before the firmware resets the indices.
+  */
+ void vince_bt_pronto_down(void);
+ void
+ vince_bt_pronto_down(void)
+ {
+-	if (vbt_up) {
+-		vbt_up = false;
++	lck_mtx_lock(&vbt_smd_lock);
++	bool was_up = vbt_up;
++	vbt_up = false;
++	vbt_pronto_paused = true;
++	vbt_pause_generation = vince_pronto_generation;
++	lck_mtx_unlock(&vbt_smd_lock);
++	if (was_up) {
+ 		printf("VINCE BT: Pronto restarting, Bluetooth paused\n");
+ 	}
+ }
+ 
++/* The SMD mutex must be held when checking the generation before reopening a channel. */
++static bool
++vbt_can_reopen(uint32_t generation)
++{
++	return generation == vince_pronto_generation && (!vbt_pronto_paused || generation != vbt_pause_generation);
++}
++
++static int
++vbt_open_channel(struct vsmd_ch *ch, uint32_t generation)
++{
++	lck_mtx_lock(&vbt_smd_lock);
++	int ret = vbt_can_reopen(generation) ? vince_smd_open(ch) : EAGAIN;
++	lck_mtx_unlock(&vbt_smd_lock);
++	return ret;
++}
++
++static bool
++vbt_mark_ready(uint32_t generation)
++{
++	lck_mtx_lock(&vbt_smd_lock);
++	bool ready = vbt_can_reopen(generation);
++	if (ready) {
++		vbt_up = true;
++		vbt_pronto_paused = false;
++	}
++	lck_mtx_unlock(&vbt_smd_lock);
++	return ready;
++}
++
+ /* find and open the two channels; 0 ok */
+ static int
+-vbt_channels(void)
++vbt_channels(uint32_t generation)
+ {
+ 	int r = -1;
+ 
+ 	bzero(&vbt_cmd, sizeof(vbt_cmd));
+ 	bzero(&vbt_acl, sizeof(vbt_acl));
+ 	for (int i = 0; i < 480 && (!vince_smd_find("APPS_RIVA_BT_CMD", &vbt_cmd) || !vince_smd_find("APPS_RIVA_BT_ACL", &vbt_acl)); i++) {
++		if (generation != vince_pronto_generation) {
++			return EAGAIN;
++		}
+ 		vince_smd_sleep(250);
+ 	}
+ 	if (!vince_smd_find("APPS_RIVA_BT_CMD", &vbt_cmd) || !vince_smd_find("APPS_RIVA_BT_ACL", &vbt_acl)) {
+ 		printf("VINCE BT: no BT channels (Pronto not started by the shim?)\n");
+ 		return -1;
+ 	}
+-	for (int i = 0; i < 20 && (r = vince_smd_open(&vbt_cmd)) != 0; i++) {
++	for (int i = 0; i < 20 && (r = vbt_open_channel(&vbt_cmd, generation)) != 0; i++) {
++		if (r == EAGAIN) {
++			return r;
++		}
+ 		vince_smd_sleep(500);
+ 	}
+ 	if (r) {
+@@ -450,7 +523,10 @@ vbt_channels(void)
+ 		return -2;
+ 	}
+ 	r = -1;
+-	for (int i = 0; i < 20 && (r = vince_smd_open(&vbt_acl)) != 0; i++) {
++	for (int i = 0; i < 20 && (r = vbt_open_channel(&vbt_acl, generation)) != 0; i++) {
++		if (r == EAGAIN) {
++			return r;
++		}
+ 		vince_smd_sleep(500);
+ 	}
+ 	if (r) {
+@@ -465,14 +541,22 @@ vbt_thread(void *arg, wait_result_t w)
+ {
+ #pragma unused(arg, w)
+ 	uint8_t buf[MAXH4];
+-	uint32_t generation = vince_pronto_generation;
++	uint32_t generation;
++	int err;
+ 
+-	if (vbt_channels()) {
+-		goto out;
+-	}
+ 	PE_parse_boot_argn("vincebtaddr", &vbt_addr_on, sizeof(vbt_addr_on));
+ 	PE_parse_boot_argn("vincebtlog", &vbt_logmax, sizeof(vbt_logmax));
+-	vbt_up = true;
++	for (;;) {
++		generation = vince_pronto_generation;
++		err = vbt_channels(generation);
++		if (err < 0 || (err == 0 && vbt_mark_ready(generation))) {
++			break;
++		}
++		vince_smd_sleep(100);
++	}
++	if (err) {
++		goto out;
++	}
+ 	printf("VINCE BT: controller channels open\n");
+ 	printf("VINCE BT: IOKit services: %d\n", vince_bt_iokit_publish());
+ 	for (;;) {
+@@ -483,17 +567,22 @@ vbt_thread(void *arg, wait_result_t w)
+ 			 * Pronto (Wi-Fi and Bluetooth) was restarted after a firmware crash: the channels are new. bluetoothd gives up
+ 			 * on the old controller and launchd starts it again, which then finds these.
+ 			 */
+-			vbt_up = false;
+ 			vince_smd_sleep(1000);
+-			generation = vince_pronto_generation;
+-			n = vbt_channels();
+-			printf("VINCE BT: channels after the Pronto restart: %d\n", n);
+-			if (n) {
+-				goto out;
++			uint32_t next = vince_pronto_generation;
++			n = vbt_channels(next);
++			if (n != EAGAIN) {
++				printf("VINCE BT: channels after the Pronto restart: %d\n", n);
++			}
++			if (n || !vbt_mark_ready(next)) {
++				continue;
+ 			}
+-			vbt_up = true;
++			generation = next;
+ 		}
+-		n = vince_smd_recv(&vbt_cmd, buf, sizeof(buf), 0);
++		if (!vbt_ready()) {
++			vince_smd_sleep(20);
++			continue;
++		}
++		n = vbt_smd_recv(&vbt_cmd, buf, sizeof(buf));
+ 		if (n > 0) {
+ 			if (n >= 6 + 19 && buf[0] == 0x0e && buf[3] == 0x02 && buf[4] == 0x10 && buf[5] == 0x00) {
+ 				/* Read_Local_Supported_Commands: octet 18 bits 2/3 = Read/Write Default Erroneous Data Reporting, which
+@@ -507,13 +596,15 @@ vbt_thread(void *arg, wait_result_t w)
+ 
+ 				bcopy(buf, reset_done, sizeof(reset_done));
+ 				vbt_set_address(buf, sizeof(buf));
+-				vbt_rx_push(0x04, reset_done, sizeof(reset_done));
++				if (vbt_ready()) {
++					vbt_rx_push(0x04, reset_done, sizeof(reset_done));
++				}
+ 			} else {
+ 				vbt_rx_push(0x04, buf, (uint32_t)n);
+ 			}
+ 			busy = 1;
+ 		}
+-		n = vince_smd_recv(&vbt_acl, buf, sizeof(buf), 0);
++		n = vbt_smd_recv(&vbt_acl, buf, sizeof(buf));
+ 		if (n > 0) {
+ 			vbt_rx_push(0x02, buf, (uint32_t)n);
+ 			busy = 1;
+@@ -556,10 +647,10 @@ vince_bt_pipe_count(int p)
+ int
+ vince_bt_hci_open(void)
+ {
+-	for (int i = 0; i < 600 && !vbt_up; i++) {      /* 0268: up to 30 s, a Pronto restart takes about 10 */
++	for (int i = 0; i < 600 && !vbt_ready(); i++) {      /* 0268: up to 30 s, a Pronto restart takes about 10 */
+ 		vince_smd_sleep(50);
+ 	}
+-	if (!vbt_up) {
++	if (!vbt_ready()) {
+ 		return -1;
+ 	}
+ 	lck_mtx_lock(vbt_lock);
+diff --git a/bsd/dev/vince_smd.c b/bsd/dev/vince_smd.c
+index e334e68..b77917d 100644
+--- a/bsd/dev/vince_smd.c
++++ b/bsd/dev/vince_smd.c
+@@ -1533,10 +1533,11 @@ vince_pronto_restart(void)
+ 	if (!vp_active) {
+ 		return -1;
+ 	}
+-	int r = vince_pronto_boot_ex(true) == 0 ? 0 : -2;
+-
++	if (vince_pronto_boot_ex(true) != 0) {
++		return -2;
++	}
+ 	vince_pronto_generation++;
+-	return r;
++	return 0;
+ }
+ 
+ void

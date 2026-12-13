@@ -1,0 +1,71 @@
+xnu: record real Wi-Fi post-association timing
+
+Record the timestamp at the actual firmware request, whether it
+precedes the AP response or follows it. An incomplete join has no
+HAL completion timestamp and must not report an unsigned duration.
+
+diff --git a/bsd/dev/vince_wlan.c b/bsd/dev/vince_wlan.c
+--- a/bsd/dev/vince_wlan.c
++++ b/bsd/dev/vince_wlan.c
+@@ -532,9 +532,17 @@
+ static void
+ vw_log_assoc(const struct va_result *r)
+ {
+-	printf("VINCE WLAN: assoc step %d (%s) err %d auth %u assoc %u aid %u; us after the answer: post-assoc request %u, all HAL steps %u\n",
++	if (r->t_assoc_resp_us == 0 || r->t_post_sent_us == 0 || r->t_done_us < r->t_assoc_resp_us) {
++		printf("VINCE WLAN: assoc step %d (%s) err %d auth %u assoc %u aid %u; timing incomplete\n",
++		    r->step, va_step_name(r->step), r->err, r->auth_status, r->assoc_status, r->aid);
++		return;
++	}
++	bool early = r->t_post_sent_us < r->t_assoc_resp_us;
++	uint64_t post_offset = early ? r->t_assoc_resp_us - r->t_post_sent_us : r->t_post_sent_us - r->t_assoc_resp_us;
++	printf("VINCE WLAN: assoc step %d (%s) err %d auth %u assoc %u aid %u; post-assoc request %llu us %s the answer, HAL finished %llu us after\n",
+ 	    r->step, va_step_name(r->step), r->err, r->auth_status, r->assoc_status, r->aid,
+-	    (uint32_t)(r->t_post_sent_us - r->t_assoc_resp_us), (uint32_t)(r->t_done_us - r->t_assoc_resp_us));
++	    (unsigned long long)post_offset, early ? "before" : "after",
++	    (unsigned long long)(r->t_done_us - r->t_assoc_resp_us));
+ }
+ 
+ static void
+diff --git a/bsd/dev/vince_wlan_assoc.c b/bsd/dev/vince_wlan_assoc.c
+--- a/bsd/dev/vince_wlan_assoc.c
++++ b/bsd/dev/vince_wlan_assoc.c
+@@ -436,6 +436,7 @@
+ 	 * 40% of the joins). Neither that state nor the BSS update needs the answer: both are set before asking.
+ 	 */
+ 	if (s_settle_ms == 0) {
++		r->t_post_sent_us = vd_now_us();
+ 		if ((r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
+ 			r->step = 9;
+ 			return r->err;
+@@ -468,20 +469,17 @@
+ 		return -1;
+ 	}
+ 
+-	/*
+-	 * Let what the AP sends right after the association (EAPOL message 1 on a WPA2 network) land before the HAL
+-	 * requests of the post-association state; the firmware stopped reading WLAN_CTRL in about half of the runs when
+-	 * the two overlapped (seen 2026-10-24).
+-	 */
+ 	r->t_assoc_resp_us = vd_now_us();
+-	r->t_post_sent_us = vd_now_us();
+-	if (s_settle_ms != 0 && (r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
+-		r->step = 9;
+-		return r->err;
+-	}
+-	if (s_settle_ms != 0 && (r->err = config_bss(ap, 1, self[0], r))) {
+-		r->step = 10;
+-		return r->err;
++	if (s_settle_ms != 0) {
++		r->t_post_sent_us = vd_now_us();
++		if ((r->err = set_link(ap->bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE))) {
++			r->step = 9;
++			return r->err;
++		}
++		if ((r->err = config_bss(ap, 1, self[0], r))) {
++			r->step = 10;
++			return r->err;
++		}
+ 	}
+ 	s_bss_aid = 0;				/* mac80211 has not stored the AID yet when it configures the BSS */
+ 	if ((r->err = config_sta(ap, r->aid, self[0], r))) {
