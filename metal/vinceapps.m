@@ -1,0 +1,110 @@
+// vinceapps.dylib: in SpringBoard, says on the console what iPadOS thinks of an app that does not appear (VINCEAPP_ID,
+// else YouTube) next to one that does. Test builds only.
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void
+say(NSString *s)
+{
+	static int fd = -1;
+	if (fd < 0) fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	for (NSUInteger at = 0; at < s.length; at += 380) {
+		char line[900];
+		int n = snprintf(line, sizeof(line), "vinceapps: %s\n", [s substringWithRange:NSMakeRange(at, MIN((NSUInteger)380, s.length - at))].UTF8String);
+		if (n > 0) (void)write(fd >= 0 ? fd : 2, line, (size_t)MIN(n, (int)sizeof(line) - 1));
+	}
+}
+
+// every getter without arguments of a class that returns a number or an object
+static NSString *
+facts(id o, Class c, NSArray *only)
+{
+	NSMutableString *s = [NSMutableString string];
+	unsigned n = 0;
+	objc_property_t *p = class_copyPropertyList(c, &n);
+	for (unsigned i = 0; i < n; i++) {
+		char *g = property_copyAttributeValue(p[i], "G"), *t = property_copyAttributeValue(p[i], "T");
+		NSString *name = @(property_getName(p[i]));
+		SEL sel = sel_registerName(g ? g : name.UTF8String);
+		if (only && ![only containsObject:name]) continue;
+		if (t == NULL || ![o respondsToSelector:sel]) continue;
+		@try {
+			if (strchr("Bc", t[0])) [s appendFormat:@" %@=%d", name, ((BOOL (*)(id, SEL))objc_msgSend)(o, sel)];
+			else if (strchr("iIsSlLqQC", t[0])) [s appendFormat:@" %@=%lld", name, ((long long (*)(id, SEL))objc_msgSend)(o, sel)];
+			else if (only && t[0] == '@') {
+				NSString *d = [((id (*)(id, SEL))objc_msgSend)(o, sel) description];
+				[s appendFormat:@" %@=%@", name, d.length > 160 ? [d substringToIndex:160] : d];
+			}
+		} @catch (id e) {
+			[s appendFormat:@" %@=!", name];
+		}
+	}
+	return s;
+}
+
+static id
+get(id o, const char *sel)
+{
+	SEL s = sel_registerName(sel);
+	return [o respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(o, s) : nil;
+}
+
+static id
+get1(id o, const char *sel, id a)
+{
+	SEL s = sel_registerName(sel);
+	return [o respondsToSelector:s] ? ((id (*)(id, SEL, id))objc_msgSend)(o, s, a) : nil;
+}
+
+static void
+look(NSString *b)
+{
+	id proxy = get1(objc_getClass("LSApplicationProxy"), "applicationProxyForIdentifier:", b);
+	say([NSString stringWithFormat:@"== %@ proxy %@", b, proxy]);
+	if (proxy) {
+		say(facts(proxy, objc_getClass("LSApplicationProxy"), nil));
+		say(facts(proxy, objc_getClass("LSApplicationProxy"), @[@"appTags", @"applicationType", @"supportedDeviceFamily", @"installType", @"bundleURL", @"signerIdentity", @"requiredDeviceCapabilities", @"deviceFamily", @"appState", @"applicationVariant"]));
+		id state = get(proxy, "appState");
+		say([NSString stringWithFormat:@"state %@", facts(state, [state class], nil)]);
+	}
+	NSError *e = nil;
+	Class r = objc_getClass("LSApplicationRecord");
+	id rec = [r alloc];
+	SEL init = sel_registerName("initWithBundleIdentifier:allowPlaceholder:error:");
+	rec = [rec respondsToSelector:init] ? ((id (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(rec, init, b, YES, &e) : nil;
+	say([NSString stringWithFormat:@"record %@ error %@", rec, e]);
+	if (rec) say(facts(rec, r, nil));
+	id sb = get(objc_getClass("SBApplicationController"), "sharedInstance");
+	say([NSString stringWithFormat:@"SBApplicationController: %@", get1(sb, "applicationWithBundleIdentifier:", b)]);
+	id fb = get(objc_getClass("FBSApplicationLibrary"), "sharedInstance") ?: get(objc_getClass("FBApplicationLibrary"), "sharedInstance");
+	say([NSString stringWithFormat:@"library %@: %@", [fb class], get1(fb, "installedApplicationWithBundleIdentifier:", b)]);
+	id model = get(get(objc_getClass("SBIconController"), "sharedInstance"), "model") ?: get(get(objc_getClass("SBIconController"), "sharedInstance"), "iconModel");
+	id icon = get1(model, "applicationIconForBundleIdentifier:", b);
+	SEL vis = sel_registerName("isIconVisible:");
+	say([NSString stringWithFormat:@"icon model %@ icon %@ visible %d", [model class], icon,
+	    icon && [model respondsToSelector:vis] ? ((BOOL (*)(id, SEL, id))objc_msgSend)(model, vis, icon) : -1]);
+}
+
+__attribute__((constructor)) static void
+start(void)
+{
+	if (strcmp(getprogname(), "SpringBoard") != 0) return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60ll * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		const char *want = getenv("VINCEAPP_ID");
+		NSString *b = want ? @(want) : @"com.google.ios.youtube";
+		@try {
+			look(@"com.apple.freeform");
+			look(b);
+		} @catch (id e) {
+			say([NSString stringWithFormat:@"exception %@", e]);
+		}
+		id ws = get(objc_getClass("LSApplicationWorkspace"), "defaultWorkspace");
+		say([NSString stringWithFormat:@"open %@: %d", b, ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"), b)]);
+	});
+}

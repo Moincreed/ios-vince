@@ -1,6 +1,6 @@
 name: vincekb
 
-# The keyboard probe library (metal/vincekb.m), built alone so it takes minutes. Goes to the branch kb-builds.
+# The probe libraries for the keyboard (metal/vincekb.m) and for apps that do not appear (metal/vinceapps.m), built alone so it takes minutes. Goes to the branch kb-builds.
 on:
   workflow_dispatch:
   push:
@@ -8,13 +8,14 @@ on:
     paths:
       - ".github/workflows/vincekb.yml"
       - "metal/vincekb.m"
+      - "metal/vinceapps.m"
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -25,13 +26,17 @@ jobs:
             -framework Foundation -framework UIKit -install_name /usr/lib/vincekb.dylib \
             -o "$RUNNER_TEMP/pub/vincekb.dylib" metal/vincekb.m
           codesign -s - -f "$RUNNER_TEMP/pub/vincekb.dylib"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -O2 -Wall -fobjc-arc \
+            -framework Foundation -install_name /usr/lib/vinceapps.dylib \
+            -o "$RUNNER_TEMP/pub/vinceapps.dylib" metal/vinceapps.m
+          codesign -s - -f "$RUNNER_TEMP/pub/vinceapps.dylib"
       - name: Publish to kb-builds branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           cd "$RUNNER_TEMP/pub"
-          shasum -a 256 vincekb.dylib > SHA256SUMS
+          shasum -a 256 vincekb.dylib vinceapps.dylib > SHA256SUMS
           git init -q -b kb-builds
           echo "${{ github.sha }}" > SOURCE_COMMIT
           git add -A
