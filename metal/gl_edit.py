@@ -324,6 +324,9 @@ ngl_prof_draw(const char *fmt, ...)
 void
 ngl_prof_frame(void)
 {
+	static int on = -1;
+	if (on < 0) on = access("/private/var/db/negronigl/prof", F_OK) == 0;
+	if (!on) return;
 	uint64_t now = ngl_prof_now(), at = prof_at;
 	unsigned lines = prof_line;
 	prof_n[20]++;
@@ -489,19 +492,21 @@ for f, call in (('DrawArrays', 'glDrawArrays(mode, first, count);'), ('DrawEleme
 # Hidden drawing: CoreAnimation draws every layer from the back to the front, also those that an opaque layer covers later
 # (under a video: 5 solid rectangles, the page and 6 more layers, 50 ms of 100). When an opaque rectangle is drawn, earlier
 # draws of the same job are cut to what stays visible around it, before the GPU sees them: each draw has room in the
-# command stream for a scissor and three copies of itself (NOPs until then). The file /private/var/db/negronigl/no_drop
+# command stream for a scissor and copies of itself (NOPs until then). A draw can also come with the parts of it that are
+# not empty (see "empty parts" below). The file /private/var/db/negronigl/no_drop
 # turns it off.
 D5 = glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0]
 sub(D5, '''static inline void
-fd5_draw(struct fd_batch *batch,''', '''#define NGL_ROOM 36
+fd5_draw(struct fd_batch *batch,''', '''#define NGL_BOXES 6
+#define NGL_ROOM ((NGL_BOXES - 1) * 11 + 3)
 struct ngl_box { int x0, y0, x1, y1; };          /* x1, y1 are outside */
 struct ngl_past {
    uint32_t *pre, *at, *post;                    /* scissor, draw, copies */
    uint32_t words, vis, scissor[2];
    unsigned boxes;
-   struct ngl_box box[4];
+   struct ngl_box box[NGL_BOXES];
 };
-struct ngl_next { bool known, opaque, reads; int count; float r[4]; };
+struct ngl_next { bool known, opaque, reads, parts; int count; float r[4]; unsigned n; float part[4][4]; };
 extern __thread struct ngl_next ngl_next;         /* eagl.c: the draw to come */
 extern __thread struct ngl_past ngl_past[64];
 extern __thread unsigned ngl_pasts, ngl_past_batch, ngl_cuts;
@@ -548,7 +553,7 @@ ngl_cover(const struct ngl_box *c)
 {
    for (unsigned i = 0; i < ngl_pasts; i++) {
       struct ngl_past *d = &ngl_past[i];
-      struct ngl_box out[4];
+      struct ngl_box out[NGL_BOXES];
       unsigned n = 0;
       int64_t area = 0;
       bool fits = true;
@@ -570,7 +575,7 @@ ngl_cover(const struct ngl_box *c)
          for (unsigned j = 0; j < 4; j++) {
             if (part[j].x0 >= part[j].x1 || part[j].y0 >= part[j].y1)
                continue;
-            if (n == 4) {
+            if (n == NGL_BOXES) {
                fits = false;
                break;
             }
@@ -591,6 +596,7 @@ __attribute__((no_thread_safety_analysis)) static inline void
 fd5_draw(struct fd_batch *batch,''')
 sub(D5, '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
 ''', '''   struct ngl_past *past = NULL;
+   bool cut = false;
    if (ring == batch->draw) {
       struct ngl_next next = ngl_next;
       ngl_next = (struct ngl_next){0};
@@ -616,6 +622,32 @@ sub(D5, '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
             past = &ngl_past[ngl_pasts++];
             past->boxes = 1;
             past->box[0] = b;
+            if (next.parts) {
+               past->boxes = 0;
+               for (unsigned i = 0; i < next.n; i++) {
+                  xa = vp->scale[0] * next.part[i][0] + vp->translate[0], xb = vp->scale[0] * next.part[i][2] + vp->translate[0];
+                  ya = vp->scale[1] * next.part[i][1] + vp->translate[1], yb = vp->scale[1] * next.part[i][3] + vp->translate[1];
+                  struct ngl_box q = {MAX2((int)floorf(MIN2(xa, xb)), b.x0), MAX2((int)floorf(MIN2(ya, yb)), b.y0),
+                                      MIN2((int)ceilf(MAX2(xa, xb)), b.x1), MIN2((int)ceilf(MAX2(ya, yb)), b.y1)};
+                  /* rows that two parts share (a few pixels) go to one of them, widened: twice would blend twice */
+                  for (unsigned k = 0; k < past->boxes; k++) {
+                     struct ngl_box *o = &past->box[k], *keep, *trim;
+                     if (q.y0 >= o->y1 || q.y1 <= o->y0)
+                        continue;
+                     keep = q.x1 - q.x0 > o->x1 - o->x0 ? &q : o;
+                     trim = keep == o ? &q : o;
+                     keep->x0 = MIN2(keep->x0, trim->x0);
+                     keep->x1 = MAX2(keep->x1, trim->x1);
+                     if (trim->y0 < keep->y0)
+                        trim->y1 = keep->y0;
+                     else
+                        trim->y0 = MIN2(keep->y1, trim->y1);
+                  }
+                  if (q.x0 < q.x1 && q.y0 < q.y1)
+                     past->box[past->boxes++] = q;
+               }
+               cut = true;
+            }
             past->words = idx_buffer ? 7 : 3;
             past->vis = DRAW4(primtype, src_sel, idx_type, IGNORE_VISIBILITY);
             past->scissor[0] = ngl_xy(sc->minx, sc->miny);
@@ -642,6 +674,8 @@ sub(D5, '''      OUT_RING(ring, max_indices);
       past->post = ring->cur - 1;
       for (unsigned i = 1; i < NGL_ROOM; i++)
          OUT_RING(ring, 0);
+      if (cut)
+         ngl_rewrite(past);
    }
 
    emit_marker5(ring, 7);
@@ -655,7 +689,8 @@ __thread uint64_t ngl_cut_area;
 static void
 fd5_texture_barrier(''')
 sub(N + 'negronigl.h', '''	uint16_t prog_units[NGL_NAMES];''', '''	uint8_t pos_known[NGL_NAMES];            /* the two below are known (read once per link) */
-	GLint pos_attr[NGL_NAMES], pos_matrix[NGL_NAMES];
+	GLint pos_attr[NGL_NAMES], pos_matrix[NGL_NAMES], uv_attr[NGL_NAMES];
+	uint8_t plain[NGL_NAMES];                /* draws one texture, nothing where the texture is empty */
 	uint16_t prog_units[NGL_NAMES];''')
 sub(N + 'eagl.c', '''	draw_trace(prog, fbt, barrier ?''', '''	st->reads_target = barrier;
 	draw_trace(prog, fbt, barrier ?''')
@@ -663,7 +698,7 @@ sub(N + 'negronigl.h', '''	uint8_t pos_known[NGL_NAMES];''', '''	bool reads_targ
 	uint8_t pos_known[NGL_NAMES];''')
 sub(N + 'eagl.c', '''void
 ngl_h_DrawArrays(void *rctx,''', r'''/* what Mesa (a5xx/fd5_draw.h) is told about the draw to come */
-struct ngl_next { bool known, opaque, reads; int count; float r[4]; };
+struct ngl_next { bool known, opaque, reads, parts; int count; float r[4]; unsigned n; float part[4][4]; };
 extern __thread struct ngl_next ngl_next;
 extern __thread unsigned ngl_cuts;
 extern __thread uint64_t ngl_cut_area;
@@ -686,21 +721,210 @@ buffer_read(GLenum target, GLuint buffer, const void *at, size_t len, bool *unma
 	return p;
 }
 
+/* Empty parts: page pieces and icon layers are mostly transparent, and blending nothing costs as much as blending
+ * something (12 almost empty page pieces over a video: 35 ms a picture). A surface that is drawn again unchanged is looked
+ * through once, and from then on only the parts with something in them are drawn. */
+
+/* one sampler (unit 0), and no uniforms but the matrices: the color is the texel times the color of the points */
+static uint8_t
+plain_program(struct ngl_state *st, GLint prog)
+{
+	static unsigned told;
+	GLint n = 0;
+	if ((program_units(st, prog) & 0x7fff) != 1 || st->fbf_sampler[prog] > 0) return 0;
+	glGetProgramiv((GLuint)prog, GL_ACTIVE_UNIFORMS, &n);
+	for (GLint i = 0; i < n; i++) {
+		char name[64];
+		GLint size = 0;
+		GLenum t = 0;
+		glGetActiveUniform((GLuint)prog, (GLuint)i, sizeof(name), NULL, &size, &t, name);
+		if (t != GL_SAMPLER_2D && strcmp(name, "vertex_matrix") != 0 && strcmp(name, "texmat0") != 0 &&
+		    glGetUniformLocation((GLuint)prog, name) != st->rect_prog[prog].scale) {
+			if (told++ < 12) ngl_log("negronigl: program %d is not plain: %s", prog, name);
+			return 0;
+		}
+	}
+	GLuint sh[4];
+	GLsizei c = 0;
+	char src[2048];
+	glGetAttachedShaders((GLuint)prog, 4, &c, sh);
+	for (GLsizei i = 0; i < c; i++) {
+		GLint kind = 0;
+		glGetShaderiv(sh[i], GL_SHADER_TYPE, &kind);
+		if (kind != GL_FRAGMENT_SHADER) continue;
+		src[0] = 0;
+		glGetShaderSource(sh[i], sizeof(src), NULL, src);
+		bool plain = strlen(src) < sizeof(src) - 1 && strstr(src, "1. -") == NULL && strstr(src, "1.0 -") == NULL && strstr(src, "- s0") == NULL;
+		const char *body = strstr(src, "void main");
+		if (told++ < 12) ngl_log("negronigl: program %d plain %d: %.700s", prog, plain, body ? body : src);
+		return plain;
+	}
+	return 0;
+}
+
+/* the parts of a surface that are not empty: at most 4, in texels. False: not looked yet, or it would not help. */
+static bool
+surface_parts(struct ngl_parts *c)
+{
+	uint32_t seed = IOSurfaceGetSeed(c->surface);
+	if (c->seed != seed || c->draws == 0) {
+		c->seed = seed;
+		c->draws = 1;
+		c->n = 0;
+		c->good = false;
+		return false;
+	}
+	if (c->draws < 250) c->draws++;
+	if (c->draws != 4) return c->good;
+	size_t w = IOSurfaceGetWidth(c->surface), h = IOSurfaceGetHeight(c->surface), pitch = IOSurfaceGetBytesPerRow(c->surface);
+	enum { CELL = 32, MAX = 128 };
+	size_t cw = (w + CELL - 1) / CELL, ch = (h + CELL - 1) / CELL;
+	uint8_t from[MAX], to[MAX];              /* cells [from, to) of each row of cells */
+	if (seed == 0 || cw > MAX || ch > MAX || IOSurfaceLock(c->surface, kIOSurfaceLockReadOnly, NULL) != 0) return false;
+	uint64_t t0 = ngl_prof_now();
+	const uint8_t *base = IOSurfaceGetBaseAddress(c->surface);
+	for (size_t y = 0; y < ch && base; y++) {
+		from[y] = (uint8_t)cw;
+		to[y] = 0;
+		for (size_t row = y * CELL; row < h && row < (y + 1) * CELL; row++) {
+			const uint32_t *px = (const uint32_t *)(const void *)(base + row * pitch);
+			for (size_t x = 0; x < cw; x++) {
+				if (x >= from[y] && x < to[y]) continue;
+				uint32_t any = 0;
+				for (size_t k = x * CELL; k < w && k < (x + 1) * CELL; k++) any |= px[k];
+				if (any) {
+					from[y] = x < from[y] ? (uint8_t)x : from[y];
+					to[y] = x + 1 > to[y] ? (uint8_t)(x + 1) : to[y];
+				}
+			}
+		}
+	}
+	IOSurfaceUnlock(c->surface, kIOSurfaceLockReadOnly, NULL);
+	if (base == NULL || IOSurfaceGetSeed(c->surface) != seed) return false;
+	/* up to 4 groups of rows with the smallest area: best[g][y] = rows before y in g groups */
+	static const uint32_t NONE = 0x3fffffff;
+	static __thread uint32_t best[5][MAX + 1];
+	static __thread uint8_t start[5][MAX + 1];
+	for (int g = 0; g <= 4; g++) {
+		best[g][0] = 0;
+		for (size_t y = 1; y <= ch; y++) {
+			best[g][y] = from[y - 1] >= to[y - 1] ? best[g][y - 1] : NONE;
+			start[g][y] = (uint8_t)y;            /* y: this row is in no group */
+			uint8_t a = 255, b = 0;
+			for (size_t s = y; g > 0 && s-- > 0;) {
+				if (from[s] < to[s]) {
+					a = from[s] < a ? from[s] : a;
+					b = to[s] > b ? to[s] : b;
+				}
+				uint32_t cost = a < b ? (uint32_t)((y - s) * (size_t)(b - a)) : 0;
+				if (best[g - 1][s] != NONE && best[g - 1][s] + cost < best[g][y]) {
+					best[g][y] = best[g - 1][s] + cost;
+					start[g][y] = (uint8_t)s;
+				}
+			}
+		}
+	}
+	c->n = 0;
+	int g = 4;
+	for (size_t y = ch; y > 0;) {
+		size_t s = start[g][y];
+		if (s == y) {
+			y--;
+			continue;
+		}
+		uint8_t a = 255, b = 0;
+		for (size_t k = s; k < y; k++) {
+			if (from[k] < to[k]) {
+				a = from[k] < a ? from[k] : a;
+				b = to[k] > b ? to[k] : b;
+			}
+		}
+		if (a < b) {
+			uint16_t *q = c->part[c->n++];
+			q[0] = (uint16_t)(a * CELL);
+			q[1] = (uint16_t)(s * CELL);
+			q[2] = (uint16_t)((size_t)b * CELL < w ? (size_t)b * CELL : w);
+			q[3] = (uint16_t)(y * CELL < h ? y * CELL : h);
+		}
+		y = s;
+		g--;
+	}
+	c->good = (size_t)best[4][ch] * 10 < cw * ch * 9;
+	static unsigned told;
+	if (told++ < 40) {
+		ngl_log("negronigl: surface %u %zux%zu: %u parts, %u of %zu cells, %llu us", IOSurfaceGetID(c->surface), w, h, c->n,
+		    best[4][ch], cw * ch, (unsigned long long)(ngl_prof_now() - t0) / 1000);
+	}
+	return c->good;
+}
+
+/* the parts of a draw (clip space) that its texture has something in */
+static void
+draw_parts(struct ngl_state *st, GLint prog, const float uv[4], struct ngl_next *n)
+{
+	GLuint tex = st->unit_held[0];
+	GLint sr = 0, dr = 0, sa = 0, da = 0, eq = 0;
+	float tm[4] = {1, 1, 0, 0}, at[4];
+	if (!st->plain[prog] || tex == 0 || tex >= NGL_NAMES || st->parts[tex].surface == NULL) return;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &sr);
+	glGetIntegerv(GL_BLEND_DST_RGB, &dr);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &sa);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &da);
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq);
+	if (sr != GL_ONE || sa != GL_ONE || dr != GL_ONE_MINUS_SRC_ALPHA || da != GL_ONE_MINUS_SRC_ALPHA || eq != GL_FUNC_ADD) return;
+	struct ngl_parts *c = &st->parts[tex];
+	if (!surface_parts(c)) return;
+	GLint loc = glGetUniformLocation((GLuint)prog, "texmat0");
+	if (loc >= 0) glGetUniformfv((GLuint)prog, loc, tm);
+	float size[2] = {(float)IOSurfaceGetWidth(c->surface), (float)IOSurfaceGetHeight(c->surface)};
+	for (int i = 0; i < 4; i++) {
+		/* in texels */
+		at[i] = (uv[i] * tm[i & 1] + tm[2 + (i & 1)]) * (st->rect_prog[prog].program ? 1 : size[i & 1]);
+		if (at[i] < -1 || at[i] > size[i & 1] + 1) return;
+	}
+	if (fabsf(at[2] - at[0]) < 1 || fabsf(at[3] - at[1]) < 1) return;
+	GLint vp[4] = {0};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	for (unsigned i = 0; i < c->n; i++) {
+		for (int k = 0; k < 2; k++) {
+			/* what filtering can reach beyond the part */
+			float d = at[2 + k] - at[k], px = (n->r[2 + k] - n->r[k]) / 2 * (float)vp[2 + k];
+			float more = 2 + fabsf(d) / (px > 1 ? px : 1);
+			float a = ((float)c->part[i][k] - more - at[k]) / d, b = ((float)c->part[i][2 + k] + more - at[k]) / d;
+			if (a > b) { float s = a; a = b; b = s; }
+			a = a < 0 ? 0 : a > 1 ? 1 : a;
+			b = b < 0 ? 0 : b > 1 ? 1 : b;
+			n->part[i][k] = n->r[k] + a * (n->r[2 + k] - n->r[k]);
+			n->part[i][2 + k] = n->r[k] + b * (n->r[2 + k] - n->r[k]);
+		}
+	}
+	n->n = c->n;
+	n->parts = true;
+	ngl_prof_add(22, 0, 0);
+}
+
 /* The rectangle (clip space) that a draw of at most 6 points fills or lies in. False: not known. */
 static bool
-draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum type, const void *indices, float r[4], bool *full)
+draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum type, const void *indices, float r[4], bool *full,
+    float uv[4], bool *mapped)
 {
 	unsigned idx[6], lo = ~0u, hi = 0, corners = 0;
 	GLint on = 0, size = 0, ty = 0, stride = 0, vbo = 0, ebo = 0, was = 0;
 	void *ptr = NULL;
 	bool unmap = false;
-	float m[16], x[6], y[6];
-	*full = false;
+	float m[16], x[6], y[6], u[6], v_[6];
+	bool have_uv = false;
+	unsigned seen = 0;
+	GLint tptr_on = 0, tstride = 0, tvbo = 0, tty = 0;
+	void *tptr = NULL;
+	*full = *mapped = false;
 	if (prog <= 0 || prog >= NGL_NAMES || count < 3 || count > 6) return false;
 	if (!st->pos_known[prog]) {
 		st->pos_known[prog] = 1;
 		st->pos_attr[prog] = glGetAttribLocation((GLuint)prog, "vertex_position");
 		st->pos_matrix[prog] = glGetUniformLocation((GLuint)prog, "vertex_matrix");
+		st->uv_attr[prog] = glGetAttribLocation((GLuint)prog, "vertex_texcoord0");
+		st->plain[prog] = plain_program(st, prog);
 	}
 	if (st->pos_attr[prog] < 0 || st->pos_matrix[prog] < 0) return false;
 	if (type != 0) {
@@ -741,6 +965,21 @@ draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum t
 	const uint8_t *v = buffer_read(GL_ARRAY_BUFFER, (GLuint)vbo, (const uint8_t *)ptr + (size_t)lo * (size_t)stride,
 	    (size_t)(hi - lo) * (size_t)stride + (size_t)size * 4, &unmap);
 	bool ok = v != NULL;
+	if (ok && st->uv_attr[prog] >= 0) {
+		/* texture coordinates: in the same array as the positions */
+		GLuint b = (GLuint)st->uv_attr[prog];
+		glGetVertexAttribiv(b, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &tptr_on);
+		glGetVertexAttribiv(b, GL_VERTEX_ATTRIB_ARRAY_TYPE, &tty);
+		glGetVertexAttribiv(b, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &tstride);
+		glGetVertexAttribiv(b, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &tvbo);
+		glGetVertexAttribPointerv(b, GL_VERTEX_ATTRIB_ARRAY_POINTER, &tptr);
+		ptrdiff_t off = (const uint8_t *)tptr - (const uint8_t *)ptr;
+		have_uv = vbo == 0 && tvbo == 0 && tptr_on && tty == GL_FLOAT && tstride == stride && off >= 0 && off + 8 <= stride;
+		for (GLsizei i = 0; i < count && have_uv; i++) {
+			memcpy(&u[i], v + (size_t)(idx[i] - lo) * (size_t)stride + off, 4);
+			memcpy(&v_[i], v + (size_t)(idx[i] - lo) * (size_t)stride + off + 4, 4);
+		}
+	}
 	for (GLsizei i = 0; i < count && ok; i++) {
 		float p[4] = {0, 0, 0, 1};
 		memcpy(p, v + (size_t)(idx[i] - lo) * (size_t)stride, (size_t)size * 4);
@@ -767,6 +1006,15 @@ draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum t
 		corners |= 1u << ((g ? 1 : 0) | (t ? 2 : 0));
 	}
 	*full = corners == 15 && r[2] - r[0] > 4 * e && r[3] - r[1] > 4 * e;
+	for (GLsizei i = 0; i < count && *full && have_uv; i++) {
+		/* the texture runs along the axes too: uv = its coordinates at the left, bottom, right, top */
+		int g = x[i] > r[2] - e ? 2 : 0, h = y[i] > r[3] - e ? 3 : 1;
+		if (((seen >> g) & 1 && fabsf(uv[g] - u[i]) > 0.01f) || ((seen >> h) & 1 && fabsf(uv[h] - v_[i]) > 0.01f)) return true;
+		uv[g] = u[i];
+		uv[h] = v_[i];
+		seen |= 1u << g | 1u << h;
+	}
+	*mapped = *full && have_uv;
 	return true;
 }
 
@@ -781,7 +1029,11 @@ hidden_draws(struct ngl_state *st, GLenum mode, GLint first, GLsizei count, GLen
 	if (off < 0) off = access(NGL_GATE_DIR "/no_drop", F_OK) == 0;
 	if (off) return;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-	n.known = draw_rect(st, prog, first, count, type, indices, n.r, &full);
+	float uv[4] = {0};
+	bool mapped = false;
+	n.known = draw_rect(st, prog, first, count, type, indices, n.r, &full, uv, &mapped);
+	bool inside = n.known && n.r[0] >= -1.0001f && n.r[1] >= -1.0001f && n.r[2] <= 1.0001f && n.r[3] <= 1.0001f;
+	if (mapped && inside && !n.reads && glIsEnabled(GL_BLEND) && (n.r[2] - n.r[0]) * (n.r[3] - n.r[1]) > 0.01f) draw_parts(st, prog, uv, &n);
 	for (int i = 0; i < 4 && n.known; i++) n.r[i] = n.r[i] < -1 ? -1 : n.r[i] > 1 ? 1 : n.r[i];
 	if (full && !n.reads && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_STENCIL_TEST) && !glIsEnabled(GL_DEPTH_TEST) &&
 	    ((mode == GL_TRIANGLES && count == 6) || ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4))) {
@@ -828,3 +1080,57 @@ sub(N + 'eagl.c', '''	if (fbt <= 0) {
 ''')
 sub(N + 'shaders.c', '	st->prog_units[program] = 0;\n', '	st->prog_units[program] = 0;\n	st->pos_known[program] = 0;\n')
 sub(N + 'eagl.c', '#include <string.h>\n', '#include <string.h>\n#include <unistd.h>\n')
+# the surface of each texture, for its empty parts
+sub(N + 'negronigl.h', '''struct ngl_rect_prog {''', '''struct ngl_parts {                      /* a texture that is an IOSurface, and where it has something in it */
+	IOSurfaceRef surface;
+	uint32_t seed;
+	uint8_t draws, n;                        /* draws since it changed, parts */
+	bool good;
+	uint16_t part[4][4];                     /* texels: left, top, right, bottom */
+};
+
+struct ngl_rect_prog {''')
+sub(N + 'negronigl.h', '''	struct ngl_copy copies[NGL_NAMES];
+''', '''	struct ngl_copy copies[NGL_NAMES];
+	struct ngl_parts parts[NGL_NAMES];
+''')
+sub(N + 'surface.c', '''	if (st == NULL || tex >= NGL_NAMES) return;
+	struct ngl_copy *c = &st->copies[tex];
+''', '''	if (st == NULL || tex >= NGL_NAMES) return;
+	struct ngl_parts *p = &st->parts[tex];
+	if (p->surface) CFRelease(p->surface);
+	memset(p, 0, sizeof(*p));
+	struct ngl_copy *c = &st->copies[tex];
+''')
+sub(N + 'surface.c', '''	ngl_tex_size(target, 0, (GLsizei)w, (GLsizei)h);
+	if (glGetError() != GL_NO_ERROR) return false;
+	return true;
+''', '''	ngl_tex_size(target, 0, (GLsizei)w, (GLsizei)h);
+	if (glGetError() != GL_NO_ERROR) return false;
+	if (st && tex < NGL_NAMES && w * h >= 65536 && w <= 4096 && h <= 4096 && IOSurfaceGetBytesPerElement(s) == 4 &&
+	    (pf == PIPE_FORMAT_B8G8R8A8_UNORM || pf == PIPE_FORMAT_R8G8B8A8_UNORM)) {
+		st->parts[tex].surface = (IOSurfaceRef)CFRetain(s);
+	}
+	return true;
+''')
+sub(N + 'eagl.c', '''ngl_h_FramebufferTexture2D(void *rctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
+{
+	NGL_CUR(rctx);
+''', '''ngl_h_FramebufferTexture2D(void *rctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
+{
+	NGL_CUR(rctx);
+	ngl_copy_forget(st_of(rctx), texture);   /* the GPU writes it: no telling what is in it */
+''')
+sub(N + 'eagl.c', '#include <string.h>\n', '#include <string.h>\n#include <math.h>\n#include <stddef.h>\n')
+# madvise does nothing in the kernel, and Mesa calls it 200 times a picture
+sub(N + 'drm/negroni_drm.c', '''		return ENODEV;
+	}
+	if (abi == NGL_ABI_MSM_STRUCT) {
+		if (index == DRM_MSM_GEM_SUBMIT''', '''		return ENODEV;
+	}
+	if (index == DRM_MSM_GEM_MADVISE) {
+		((struct drm_msm_gem_madvise *)data)->retained = 1;
+		return 0;
+	}
+	if (abi == NGL_ABI_MSM_STRUCT) {
+		if (index == DRM_MSM_GEM_SUBMIT''')
