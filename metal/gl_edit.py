@@ -443,7 +443,7 @@ fd5_texture_barrier(struct pipe_context *pctx, unsigned flags) disable_thread_sa
    if (job < 0)
       job = access("/private/var/db/negronigl/barrier_job", F_OK) == 0;
    if (job || !FD_DBG(SYSMEM)) {
-      fd_context_flush(pctx, NULL, 0);
+      pctx->flush(pctx, NULL, 0);
       return;
    }
 
