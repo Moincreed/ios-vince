@@ -1,6 +1,6 @@
-"""Full-screen keyboard for the iPad port: three 4-byte changes to UIKitCore in the iPadOS 16.7.x dyld shared cache
+"""Full-screen keyboard for the iPad port: three 4-byte changes to UIKitCore, and one to QuartzCore for Safari video, in the iPadOS 16.7.x dyld shared cache
 (J71sAP, cache uuid 9bec380a..., subcache .03). Usage:
-  ipad_kb_patch.py CACHE_DIR                 show the three places and their bytes
+  ipad_kb_patch.py CACHE_DIR                 show the places and their bytes
   ipad_kb_patch.py CACHE_DIR --file F.03     patch a copy of dyld_shared_cache_arm64.03 in place (new|old with --undo)
 
 Why: on a screen taller than an iPad (768x1536 points) iPadOS
@@ -9,6 +9,8 @@ Why: on a screen taller than an iPad (768x1536 points) iPadOS
  2. treats any screen taller than 1194 points as a 12.9" iPad Pro (UIKeyboardGetDerivedKeyboardForSpecificOrientation)
     and builds a "derived" keyboard whose height comes out as 24 points, so the keys sit below the screen.
 The changes make every size use the 768x1024 keyboard type and skip the 12.9" path, as a real 768x1024 iPad does.
+The QuartzCore change: CoreAnimation hands a video to the display as a layer of its own (420v, scaled). Our display
+driver shows one BGRA layer only, so the video was black. Now CoreAnimation draws it into the normal picture.
 The kernel does not check 16K-page code hashes on this port (patch 0093), so the edited cache loads as it is.
 On the phone the file lies whole on userdata; auto/dscpatch.py (scratchpad) wrote these bytes there from recovery,
 checking the 64 bytes around each place first.
@@ -20,6 +22,7 @@ PATCHES = [
     (0x18909e454, 'c9008052', '09008052', 'idiom table: mov w9,#6 -> mov w9,#0 (no size table, idiom stays iPad)'),
     (0x1896d17a0, 'f3d79f1a', '13008052', 'derived keyboard: cset w19,gt (height > 1194) -> mov w19,#0'),
     (0x1896d1880, 'e8c79f1a', '28008052', 'derived keyboard: cset w8,le (height <= 1194) -> mov w8,#1'),
+    (0x18835f39c, '540100b4', '0a000014', 'QuartzCore detach layer: cbz x20 -> b (no display layers: video is drawn by the GPU)'),
 ]
 
 
