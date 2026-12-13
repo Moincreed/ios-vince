@@ -281,7 +281,8 @@ sub(N + 'log.c', '''static pthread_once_t once = PTHREAD_ONCE_INIT;
 #include <time.h>
 static _Atomic uint64_t prof_ns[24], prof_n[24], prof_bytes[24];
 static _Atomic uint64_t prof_at;
-static char prof_lines[96][120];
+static char prof_lines[220][150];
+bool ngl_prof_tracing;  /* this picture's draws are timed: the GPU is waited for before and after each */
 static _Atomic unsigned prof_line;
 static _Atomic bool prof_video;
 static unsigned prof_traces;
@@ -311,7 +312,7 @@ void
 ngl_prof_draw(const char *fmt, ...)
 {
 	unsigned i = prof_line++;
-	if (i < 96) {
+	if (i < 220) {
 		va_list ap;
 		va_start(ap, fmt);
 		vsnprintf(prof_lines[i], sizeof(prof_lines[i]), fmt, ap);
@@ -326,11 +327,13 @@ ngl_prof_frame(void)
 	uint64_t now = ngl_prof_now(), at = prof_at;
 	unsigned lines = prof_line;
 	prof_n[20]++;
-	if (prof_video && lines > 4 && prof_traces < 6 && prof_n[20] % 16 == 0) {
+	bool traced = ngl_prof_tracing;
+	ngl_prof_tracing = prof_video && lines > 4 && prof_traces < 3 && prof_n[20] % 32 == 31;
+	if (traced) {
 		prof_traces++;
 		ngl_log("negronigl: PROF picture of %u draws, %llu us since the last one", lines,
 		    (unsigned long long)(now - prof_frame) / 1000);
-		for (unsigned i = 0; i < lines && i < 96; i++) {
+		for (unsigned i = 0; i < lines && i < 220; i++) {
 			ngl_log("negronigl: PROF  %s", prof_lines[i]);
 		}
 	}
@@ -361,6 +364,7 @@ PROF = '''uint64_t ngl_prof_now(void);
 void ngl_prof_add(unsigned what, uint64_t ns, uint64_t bytes);
 void ngl_prof_draw(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void ngl_prof_frame(void);
+extern bool ngl_prof_tracing;
 '''
 sub(N + 'drm/negroni_drm.h', '''void ngl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 ''', '''void ngl_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -399,7 +403,7 @@ draw_trace(GLint prog, GLint fbt, int barrier)
 	ngl_prof_add(19, 0, 0);
 	if (fb != last) ngl_prof_add(17, 0, 0);
 	if (barrier) ngl_prof_add(16, 0, 0);
-	ngl_prof_draw("%llu fb %d%s tex %d prog %d view %dx%d scissor %d,%d %dx%d blend %d%s",
+	if (ngl_prof_tracing) ngl_prof_draw("%llu fb %d%s tex %d prog %d view %dx%d scissor %d,%d %dx%d blend %d%s",
 	    (unsigned long long)(ngl_prof_now() / 1000 % 10000000), fb, fb != last ? " NEW" : "", fbt, prog, v[2], v[3],
 	    s[0], s[1], s[2], s[3], glIsEnabled(GL_BLEND), barrier == 2 ? " FETCH" : barrier ? " SELF" : "");
 	last = fb;
@@ -469,3 +473,16 @@ sub(G5, '#include "pipe/p_state.h"\n', '#include <unistd.h>\n#include "pipe/p_st
 sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/freedreno_context.c')[0],
     '   pctx->texture_barrier = fd_texture_barrier;\n',
     '   if (!pctx->texture_barrier)\n      pctx->texture_barrier = fd_texture_barrier;\n')
+# the GPU's time of each draw of a traced picture
+for f, call in (('DrawArrays', 'glDrawArrays(mode, first, count);'), ('DrawElements', 'glDrawElements(mode, count, type, indices);')):
+    sub(N + 'eagl.c', '	draw_prep(st_of(rctx));\n	' + call + '\n', '''	draw_prep(st_of(rctx));
+	if (__builtin_expect(ngl_prof_tracing, 0)) {
+		glFinish();
+		uint64_t t = ngl_prof_now();
+		''' + call + '''
+		glFinish();
+		ngl_prof_draw("  ^ %llu us, %d points", (unsigned long long)(ngl_prof_now() - t) / 1000, count);
+	} else {
+		''' + call + '''
+	}
+''')
