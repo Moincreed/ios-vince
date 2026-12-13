@@ -488,45 +488,169 @@ for f, call in (('DrawArrays', 'glDrawArrays(mode, first, count);'), ('DrawEleme
 ''')
 # Hidden drawing: CoreAnimation draws every layer from the back to the front, also those that an opaque layer covers later
 # (under a video: 5 solid rectangles, the page and 6 more layers, 50 ms of 100). When an opaque rectangle is drawn, earlier
-# draws of the same job that lie inside it become NOPs before the GPU sees them. The file /private/var/db/negronigl/no_drop
+# draws of the same job are cut to what stays visible around it, before the GPU sees them: each draw has room in the
+# command stream for a scissor and three copies of itself (NOPs until then). The file /private/var/db/negronigl/no_drop
 # turns it off.
-sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0], '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
-''', '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
-   if (ring == batch->draw) {
-      /* negronigl: where the draw is, so that it can be taken back */
-      ngl_draw_count++;
-      ngl_draw.at = ring->cur - 1;
-      ngl_draw.words = idx_buffer ? 7 : 3;
-      ngl_draw.batch = batch->seqno;
-   }
-''')
-sub(glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0], '''static inline void
-fd5_draw(struct fd_batch *batch,''', '''struct ngl_draw {
-   uint32_t *at;
-   uint32_t words, batch;
+D5 = glob.glob('out/gpu/mesa-*/src/gallium/drivers/freedreno/a5xx/fd5_draw.h')[0]
+sub(D5, '''static inline void
+fd5_draw(struct fd_batch *batch,''', '''#define NGL_ROOM 36
+struct ngl_box { int x0, y0, x1, y1; };          /* x1, y1 are outside */
+struct ngl_past {
+   uint32_t *pre, *at, *post;                    /* scissor, draw, copies */
+   uint32_t words, vis, scissor[2];
+   unsigned boxes;
+   struct ngl_box box[4];
 };
-extern struct ngl_draw ngl_draw, ngl_hide[64];
-extern unsigned ngl_draw_count, ngl_hide_count;
+struct ngl_next { bool known, opaque, reads; int count; float r[4]; };
+extern __thread struct ngl_next ngl_next;         /* eagl.c: the draw to come */
+extern __thread struct ngl_past ngl_past[64];
+extern __thread unsigned ngl_pasts, ngl_past_batch, ngl_cuts;
+extern __thread uint64_t ngl_cut_area;
+
+static inline uint32_t
+ngl_xy(int x, int y)
+{
+   return A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(x) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(y);
+}
+
+/* write a draw again: only its boxes */
+static inline void
+ngl_rewrite(struct ngl_past *d)
+{
+   uint32_t *p = d->post;
+
+   if (d->boxes == 0) {
+      d->at[0] = pm4_pkt7_hdr(CP_NOP, d->words);
+   } else {
+      d->pre[0] = pm4_pkt4_hdr(REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
+      d->pre[1] = ngl_xy(d->box[0].x0, d->box[0].y0);
+      d->pre[2] = ngl_xy(d->box[0].x1 - 1, d->box[0].y1 - 1);
+      for (unsigned i = 1; i < d->boxes; i++) {
+         *p++ = d->pre[0];
+         *p++ = ngl_xy(d->box[i].x0, d->box[i].y0);
+         *p++ = ngl_xy(d->box[i].x1 - 1, d->box[i].y1 - 1);
+         *p++ = d->at[0];
+         *p++ = d->vis;
+         for (unsigned w = 2; w <= d->words; w++)
+            *p++ = d->at[w];
+      }
+   }
+   *p++ = pm4_pkt4_hdr(REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
+   *p++ = d->scissor[0];
+   *p++ = d->scissor[1];
+   if (p < d->post + NGL_ROOM)
+      *p = pm4_pkt7_hdr(CP_NOP, d->post + NGL_ROOM - p - 1);
+}
+
+/* an opaque box covers what is below it */
+static inline void
+ngl_cover(const struct ngl_box *c)
+{
+   for (unsigned i = 0; i < ngl_pasts; i++) {
+      struct ngl_past *d = &ngl_past[i];
+      struct ngl_box out[4];
+      unsigned n = 0;
+      int64_t area = 0;
+      bool fits = true;
+
+      for (unsigned k = 0; k < d->boxes; k++) {
+         const struct ngl_box *b = &d->box[k];
+         int x0 = MAX2(b->x0, c->x0), x1 = MIN2(b->x1, c->x1);
+         int y0 = MAX2(b->y0, c->y0), y1 = MIN2(b->y1, c->y1);
+         struct ngl_box part[4] = {
+            {b->x0, b->y0, b->x1, y0}, {b->x0, y1, b->x1, b->y1}, {b->x0, y0, x0, y1}, {x1, y0, b->x1, y1},
+         };
+
+         if (x0 >= x1 || y0 >= y1) {
+            part[0] = *b;
+            part[1] = part[2] = part[3] = (struct ngl_box){0, 0, 0, 0};
+         } else {
+            area += (int64_t)(x1 - x0) * (y1 - y0);
+         }
+         for (unsigned j = 0; j < 4; j++) {
+            if (part[j].x0 >= part[j].x1 || part[j].y0 >= part[j].y1)
+               continue;
+            if (n == 4) {
+               fits = false;
+               break;
+            }
+            out[n++] = part[j];
+         }
+      }
+      if (area == 0 || !fits || (n > d->boxes && area < 16384))
+         continue;
+      memcpy(d->box, out, sizeof(out));
+      d->boxes = n;
+      ngl_rewrite(d);
+      ngl_cuts++;
+      ngl_cut_area += area;
+   }
+}
 
 static inline void
 fd5_draw(struct fd_batch *batch,''')
-sub(G5, '''   static int job = -1;
-   struct fd_context *ctx = fd_context(pctx);
-''', '''   static int job = -1;
-   struct fd_context *ctx = fd_context(pctx);
-
-   if (ngl_hide_count) {
-      for (unsigned i = 0; i < ngl_hide_count; i++) {
-         if (ctx->batch && !ctx->batch->flushed && ctx->batch->seqno == ngl_hide[i].batch)
-            *ngl_hide[i].at = pm4_pkt7_hdr(CP_NOP, ngl_hide[i].words);
+sub(D5, '''   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
+''', '''   struct ngl_past *past = NULL;
+   if (ring == batch->draw) {
+      struct ngl_next next = ngl_next;
+      ngl_next = (struct ngl_next){0};
+      if (ngl_past_batch != batch->seqno || next.reads || !FD_DBG(SYSMEM)) {
+         ngl_past_batch = batch->seqno;
+         ngl_pasts = 0;
       }
-      ngl_hide_count = 0;
-      return;
+      if (next.known && next.count == (int)count && instances == 1 && FD_DBG(SYSMEM)) {
+         const struct pipe_viewport_state *vp = &batch->ctx->viewport[0];
+         const struct pipe_scissor_state *sc = batch->ctx->current_scissor;
+         float xa = vp->scale[0] * next.r[0] + vp->translate[0], xb = vp->scale[0] * next.r[2] + vp->translate[0];
+         float ya = vp->scale[1] * next.r[1] + vp->translate[1], yb = vp->scale[1] * next.r[3] + vp->translate[1];
+         float x0 = MIN2(xa, xb), x1 = MAX2(xa, xb), y0 = MIN2(ya, yb), y1 = MAX2(ya, yb);
+         if (next.opaque) {
+            struct ngl_box c = {MAX2((int)ceilf(x0 - 0.02f), (int)sc->minx), MAX2((int)ceilf(y0 - 0.02f), (int)sc->miny),
+                                MIN2((int)floorf(x1 + 0.02f), (int)sc->maxx + 1), MIN2((int)floorf(y1 + 0.02f), (int)sc->maxy + 1)};
+            if (c.x0 < c.x1 && c.y0 < c.y1)
+               ngl_cover(&c);
+         }
+         struct ngl_box b = {MAX2((int)floorf(x0), (int)sc->minx), MAX2((int)floorf(y0), (int)sc->miny),
+                             MIN2((int)ceilf(x1), (int)sc->maxx + 1), MIN2((int)ceilf(y1), (int)sc->maxy + 1)};
+         if (ngl_pasts < 64 && b.x0 < b.x1 && b.y0 < b.y1) {
+            past = &ngl_past[ngl_pasts++];
+            past->boxes = 1;
+            past->box[0] = b;
+            past->words = idx_buffer ? 7 : 3;
+            past->vis = DRAW4(primtype, src_sel, idx_type, IGNORE_VISIBILITY);
+            past->scissor[0] = ngl_xy(sc->minx, sc->miny);
+            past->scissor[1] = ngl_xy(sc->maxx, sc->maxy);
+            OUT_PKT7(ring, CP_NOP, 2);
+            past->pre = ring->cur - 1;
+            OUT_RING(ring, 0);
+            OUT_RING(ring, 0);
+         }
+      }
    }
+   OUT_PKT7(ring, CP_DRAW_INDX_OFFSET, idx_buffer ? 7 : 3);
+   if (past)
+      past->at = ring->cur - 1;
+''')
+sub(D5, '''      OUT_RING(ring, max_indices);
+   }
+
+   emit_marker5(ring, 7);
+''', '''      OUT_RING(ring, max_indices);
+   }
+   if (past) {
+      OUT_PKT7(ring, CP_NOP, NGL_ROOM - 1);
+      past->post = ring->cur - 1;
+      for (unsigned i = 1; i < NGL_ROOM; i++)
+         OUT_RING(ring, 0);
+   }
+
+   emit_marker5(ring, 7);
 ''')
 sub(G5, '''static void
-fd5_texture_barrier(''', '''struct ngl_draw ngl_draw, ngl_hide[64];
-unsigned ngl_draw_count, ngl_hide_count;
+fd5_texture_barrier(''', '''__thread struct ngl_next ngl_next;
+__thread struct ngl_past ngl_past[64];
+__thread unsigned ngl_pasts, ngl_past_batch, ngl_cuts;
+__thread uint64_t ngl_cut_area;
 
 static void
 fd5_texture_barrier(''')
@@ -538,16 +662,11 @@ sub(N + 'eagl.c', '''	draw_trace(prog, fbt, barrier ?''', '''	st->reads_target =
 sub(N + 'negronigl.h', '''	uint8_t pos_known[NGL_NAMES];''', '''	bool reads_target;                       /* the draw to come reads what it draws on */
 	uint8_t pos_known[NGL_NAMES];''')
 sub(N + 'eagl.c', '''void
-ngl_h_DrawArrays(void *rctx,''', r'''/* a draw's place in the job that is being made (Mesa, a5xx/fd5_draw.h) */
-struct ngl_draw { uint32_t *at; uint32_t words, batch; };
-extern struct ngl_draw ngl_draw, ngl_hide[64];
-extern unsigned ngl_draw_count, ngl_hide_count;
-/* what has been drawn on the current target, and the rectangles around it (clip space) */
-static struct { struct ngl_draw d; float r[4]; } drawn[64];
-static unsigned drawn_n, drawn_count;
-static GLint drawn_fb = -1;
-static float drawn_r[4];
-static bool drawn_known;
+ngl_h_DrawArrays(void *rctx,''', r'''/* what Mesa (a5xx/fd5_draw.h) is told about the draw to come */
+struct ngl_next { bool known, opaque, reads; int count; float r[4]; };
+extern __thread struct ngl_next ngl_next;
+extern __thread unsigned ngl_cuts;
+extern __thread uint64_t ngl_cut_area;
 
 /* memory of a buffer object or of the program */
 static const uint8_t *
@@ -651,52 +770,29 @@ draw_rect(struct ngl_state *st, GLint prog, GLint first, GLsizei count, GLenum t
 	return true;
 }
 
-/* before a draw: earlier ones that it covers are taken out of the job */
+/* before a draw: where it draws, and whether it hides what is below */
 static void
 hidden_draws(struct ngl_state *st, GLenum mode, GLint first, GLsizei count, GLenum type, const void *indices)
 {
 	static int off = -1;
-	GLint prog = 0, fb = 0;
-	float *r = drawn_r;
+	GLint prog = 0;
 	bool full = false;
-	unsigned hidden = 0;
+	struct ngl_next n = {.reads = st->reads_target, .count = count};
 	if (off < 0) off = access(NGL_GATE_DIR "/no_drop", F_OK) == 0;
 	if (off) return;
-	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
-	if (fb != drawn_fb || st->reads_target) {
-		drawn_fb = fb;
-		drawn_n = 0;
-	}
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
-	drawn_known = draw_rect(st, prog, first, count, type, indices, r, &full);
-	drawn_count = ngl_draw_count;
-	for (int i = 0; i < 4 && drawn_known; i++) r[i] = r[i] < -1 ? -1 : r[i] > 1 ? 1 : r[i];
-	if (full && drawn_n > 0 && !st->reads_target && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_SCISSOR_TEST) &&
-	    !glIsEnabled(GL_STENCIL_TEST) && !glIsEnabled(GL_DEPTH_TEST) &&
+	n.known = draw_rect(st, prog, first, count, type, indices, n.r, &full);
+	for (int i = 0; i < 4 && n.known; i++) n.r[i] = n.r[i] < -1 ? -1 : n.r[i] > 1 ? 1 : n.r[i];
+	if (full && !n.reads && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_STENCIL_TEST) && !glIsEnabled(GL_DEPTH_TEST) &&
 	    ((mode == GL_TRIANGLES && count == 6) || ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4))) {
-		const float e = 0.0001f;
 		GLboolean mask[4] = {0};
-		unsigned keep = 0;
 		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-		for (unsigned i = 0; i < drawn_n && mask[0] && mask[1] && mask[2] && mask[3]; i++) {
-			const float *d = drawn[i].r;
-			if (r[0] <= d[0] + e && r[1] <= d[1] + e && r[2] >= d[2] - e && r[3] >= d[3] - e) {
-				ngl_hide[hidden++] = drawn[i].d;
-			} else {
-				drawn[keep++] = drawn[i];
-			}
-		}
-		if (hidden != 0) {
-			drawn_n = keep;
-			ngl_hide_count = hidden;
-			glTextureBarrierNV();
-			ngl_hide_count = 0;
-			ngl_prof_add(21, 0, (uint64_t)hidden * 1024);
-		}
+		n.opaque = mask[0] && mask[1] && mask[2] && mask[3];
 	}
+	ngl_next = n;
 	if (ngl_prof_tracing) {
-		ngl_prof_draw("  rect %s %d %d %d %d hides %u", full ? "full" : drawn_known ? "bounds" : "?", drawn_known ? (int)(r[0] * 10000) : 0,
-		    drawn_known ? (int)(r[1] * 10000) : 0, drawn_known ? (int)(r[2] * 10000) : 0, drawn_known ? (int)(r[3] * 10000) : 0, hidden);
+		ngl_prof_draw("  rect %s %d %d %d %d%s", full ? "full" : n.known ? "bounds" : "?", (int)(n.r[0] * 10000),
+		    (int)(n.r[1] * 10000), (int)(n.r[2] * 10000), (int)(n.r[3] * 10000), n.opaque ? " opaque" : "");
 	}
 }
 
@@ -704,10 +800,9 @@ hidden_draws(struct ngl_state *st, GLenum mode, GLint first, GLsizei count, GLen
 static void
 drawn_add(void)
 {
-	if (drawn_known && drawn_n < 64 && ngl_draw_count == drawn_count + 1) {
-		drawn[drawn_n].d = ngl_draw;
-		memcpy(drawn[drawn_n++].r, drawn_r, sizeof(drawn_r));
-	}
+	if (ngl_cuts != 0) ngl_prof_add(21, 0, ngl_cut_area);
+	ngl_cuts = 0;
+	ngl_cut_area = 0;
 }
 
 void
