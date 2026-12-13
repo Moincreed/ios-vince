@@ -87,7 +87,8 @@ def main():
             print('icons added to page %d: %s' % (len(p['iconLists']), new))
         else:
             p['SBShowNonDefaultSystemApps'] = True
-        files.append((path, plistlib.dumps(p, fmt=plistlib.FMT_BINARY)))
+        # the kernel does not cut an existing file: a shorter one would keep the old end and be refused
+        files.append((path, plistlib.dumps(p).ljust(len(data), b'\n')))
     assert len([1 for p, _ in files if p.endswith('.plist')]) == 2, files
     pos = 1 + (len(files) * 256 + 511) // 512
     table = body = b''

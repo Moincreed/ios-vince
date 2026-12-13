@@ -14,6 +14,7 @@ the phone's Cortex-A53 cannot run arm64e code. Each program is signed again, ad 
 """
 import hashlib
 import os
+import plistlib
 import stat
 import struct
 import subprocess
@@ -155,6 +156,20 @@ def check_not_encrypted(macho, name):
         off += size
 
 
+def notifications(files):
+    """iOS keeps notification settings for an app in /Applications only with this key; without it the question whether
+    the app may send notifications comes back each time it is answered. XML, and not shorter than before: the kernel
+    does not cut a file that is already there."""
+    out = []
+    for name, data, mode in files:
+        if name == 'Info.plist':
+            p = plistlib.loads(data)
+            p['SBAppUsesLocalNotifications'] = True
+            data = plistlib.dumps(p).ljust(len(data), b'\n')
+        out.append((name, data, mode))
+    return out
+
+
 def app_files(path):
     """[(path inside the .app, bytes, mode)] and the .app's name, from an .ipa or an .app folder."""
     out = []
@@ -173,7 +188,7 @@ def app_files(path):
                 rel = os.path.relpath(full, path).replace(os.sep, '/')
                 mode = 0o755 if os.stat(full).st_mode & stat.S_IXUSR else 0o644
                 out.append((rel, open(full, 'rb').read(), mode))
-        return app, out
+        return app, notifications(out)
     z = zipfile.ZipFile(path)
     apps = sorted({n.split('/')[1] for n in z.namelist() if n.startswith('Payload/') and n.count('/') >= 2
                    and n.split('/')[1].endswith('.app')})
@@ -190,7 +205,7 @@ def app_files(path):
             continue
         mode = 0o755 if unix & stat.S_IXUSR else 0o644
         out.append((info.filename[len(pre):], z.read(info), mode))
-    return app, out
+    return app, notifications(out)
 
 
 def build(inputs, out_path):
