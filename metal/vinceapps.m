@@ -1,6 +1,5 @@
 // vinceapps.dylib: in SpringBoard, says on the console what iPadOS thinks of an app that does not appear (VINCEAPP_ID,
-// for example com.google.ios.youtube) next to
-// one that does. Without VINCEAPP_ID: where each touch in SpringBoard lands. Test builds only.
+// for example com.google.ios.youtube) next to one that does. Without VINCEAPP_ID: where each touch in SpringBoard lands. Test builds only.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
@@ -105,7 +104,7 @@ chain(UIView *v)
 		if ([r isKindOfClass:[UIView class]]) {
 			UIView *w = (UIView *)r;
 			if (!w.userInteractionEnabled) [s appendString:@"(no interaction)"];
-			for (UIGestureRecognizer *g in w.gestureRecognizers) [s appendFormat:@"[%@ %ld%@]", NSStringFromClass([g class]), (long)g.state, g.enabled ? @"" : @" off"];
+			if (w.gestureRecognizers.count < 12) for (UIGestureRecognizer *g in w.gestureRecognizers) [s appendFormat:@"[%@ %ld%@]", NSStringFromClass([g class]), (long)g.state, g.enabled ? @"" : @" off"];
 		}
 	}
 	return s;
@@ -140,12 +139,45 @@ windows(void)
 	}
 }
 
+// says when a method runs; for methods whose arguments and result are numbers or objects
+static void
+trace(const char *cls, const char *name)
+{
+	Class c = objc_getClass(cls);
+	SEL sel = sel_registerName(name);
+	Method m = class_getInstanceMethod(c, sel);
+	if (m == NULL) {
+		say([NSString stringWithFormat:@"no method %s %s", cls, name]);
+		return;
+	}
+	long (*was)(id, SEL, long, long, long, long) = (long (*)(id, SEL, long, long, long, long))method_getImplementation(m);
+	IMP now = imp_implementationWithBlock(^long (id self, long a, long b, long d, long e) {
+		say([NSString stringWithFormat:@"-> %s %s %lx %lx self %@", cls, name, a, b, NSStringFromClass([self class])]);
+		long r = was(self, sel, a, b, d, e);
+		say([NSString stringWithFormat:@"<- %s %s = %lx", cls, name, r]);
+		return r;
+	});
+	if (!class_addMethod(c, sel, now, method_getTypeEncoding(m))) method_setImplementation(m, now);
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
 	if (strcmp(getprogname(), "SpringBoard") != 0) return;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30ll * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		Method m = class_getInstanceMethod([[UIApplication sharedApplication] class], @selector(sendEvent:));
+		trace("UIInterfaceActionSelectionTrackingController", "_handleActionSelectionGestureRecognizer:");
+		trace("UIInterfaceActionSelectionTrackingController", "_isPresentedAndVisible");
+		trace("UIInterfaceActionSelectionTrackingController", "_allowSelectionForCurrentGestureLocationWithGestureRecognizer:");
+		trace("UIInterfaceActionSelectionTrackingController", "_invokeHandlerForInterfaceAction:");
+		trace("UIInterfaceActionRepresentationView", "setHighlighted:");
+		trace("UIInterfaceAction", "_invokeHandlerWithCompletionBlock:");
+		trace("UIAlertController", "_invokeHandlersForAction:");
+		trace("SBUserNotificationAlert", "configure:requirePasscodeForActions:");
+		trace("SBUserNotificationAlert", "dismissIfNecessaryWithResponse:customButtonResponse:");
+		trace("SBUserNotificationAlert", "_sendResponseAndCleanUp:customButtonResponse:");
+		trace("SBUserNotificationAlert", "didDeactivateForReason:");
+		trace("SBAlertItemsController", "_deactivateAlertItem:reason:animated:alertDismissCompletion:");
 		send0 = (void (*)(id, SEL, UIEvent *))method_setImplementation(m, (IMP)send1);
 	});
 	static dispatch_source_t ti;
